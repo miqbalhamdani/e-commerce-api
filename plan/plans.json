@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "plans": [
+    {
+      "id": "free",
+      "label": "Free",
+      "priceMonthlyCents": 0,
+      "maxProducts": 50,
+      "maxCategories": 10,
+      "maxUsers": 1
+    },
+    {
+      "id": "starter",
+      "label": "Starter",
+      "priceMonthlyCents": 1900,
+      "maxProducts": 1000,
+      "maxCategories": null,
+      "maxUsers": 3
+    },
+    {
+      "id": "pro",
+      "label": "Pro",
+      "priceMonthlyCents": 4900,
+      "maxProducts": 10000,
+      "maxCategories": null,
+      "maxUsers": 10
+    }
+  ]
+}

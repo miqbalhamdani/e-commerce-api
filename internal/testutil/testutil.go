@@ -1,0 +1,447 @@
+// Package testutil provides the shared integration-test fixtures: a real
+// Postgres with every migration applied, a real Redis, and the two-org seed the
+// tenant-isolation and RBAC suites build on.
+//
+// Every wave adds its migration to migrations/ and the isolation suite picks it
+// up automatically — ApplyMigrations globs the directory in lexical order.
+package testutil
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
+	"github.com/testcontainers/testcontainers-go"
+	tcminio "github.com/testcontainers/testcontainers-go/modules/minio"
+	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
+	tcredis "github.com/testcontainers/testcontainers-go/modules/redis"
+	"github.com/testcontainers/testcontainers-go/wait"
+)
+
+// RepoRoot returns e-commerce-api/ regardless of the test's package directory.
+func RepoRoot() string {
+	_, thisFile, _, _ := runtime.Caller(0)
+	return filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", ".."))
+}
+
+// MigrationsDir is where every migration lives.
+func MigrationsDir() string { return filepath.Join(RepoRoot(), "migrations") }
+
+// DB is a live Postgres for one test binary.
+type DB struct {
+	// Pool is connected as app_rw: NOBYPASSRLS, not a table owner. This is the
+	// role the API uses, so every test exercises real RLS.
+	Pool *pgxpool.Pool
+	// AdminPool is connected as the superuser. Use it only to set up state that
+	// RLS would otherwise block, or to assert on raw rows.
+	AdminPool *pgxpool.Pool
+
+	AppDSN   string
+	AdminDSN string
+}
+
+// NewDB starts Postgres 16, applies every migration and returns pools. The
+// container is shared across the calling package via sync.Once semantics of the
+// Go test binary: each package that calls NewDB gets its own container.
+func NewDB(t *testing.T) *DB {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping container-backed test in -short mode")
+	}
+	ctx := context.Background()
+
+	container, err := tcpostgres.Run(ctx, "postgres:16-alpine",
+		tcpostgres.WithDatabase("ecommerce"),
+		tcpostgres.WithUsername("postgres"),
+		tcpostgres.WithPassword("postgres"),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("database system is ready to accept connections").
+				WithOccurrence(2).WithStartupTimeout(90*time.Second)),
+	)
+	if err != nil {
+		t.Fatalf("testutil: start postgres: %v", err)
+	}
+	t.Cleanup(func() { _ = container.Terminate(context.Background()) })
+
+	adminDSN, err := container.ConnectionString(ctx, "sslmode=disable")
+	if err != nil {
+		t.Fatalf("testutil: connection string: %v", err)
+	}
+
+	adminPool, err := pgxpool.New(ctx, adminDSN)
+	if err != nil {
+		t.Fatalf("testutil: admin pool: %v", err)
+	}
+	t.Cleanup(adminPool.Close)
+
+	if err := ApplyMigrations(ctx, adminPool); err != nil {
+		t.Fatalf("testutil: migrate: %v", err)
+	}
+
+	appDSN := rewriteUser(adminDSN, "app_rw", "app_rw")
+	appPool, err := pgxpool.New(ctx, appDSN)
+	if err != nil {
+		t.Fatalf("testutil: app pool: %v", err)
+	}
+	t.Cleanup(appPool.Close)
+
+	if err := appPool.Ping(ctx); err != nil {
+		t.Fatalf("testutil: ping as app_rw: %v", err)
+	}
+
+	return &DB{Pool: appPool, AdminPool: adminPool, AppDSN: appDSN, AdminDSN: adminDSN}
+}
+
+func rewriteUser(dsn, user, password string) string {
+	// postgres://postgres:postgres@host:port/db?params
+	at := strings.Index(dsn, "@")
+	scheme := strings.Index(dsn, "://")
+	if at < 0 || scheme < 0 {
+		return dsn
+	}
+	return dsn[:scheme+3] + user + ":" + password + dsn[at:]
+}
+
+// ApplyMigrations runs every *.sql in migrations/ in lexical order. Exported so
+// the isolation suite can prove it ran against the complete set.
+func ApplyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
+	entries, err := os.ReadDir(MigrationsDir())
+	if err != nil {
+		return fmt.Errorf("testutil: read migrations: %w", err)
+	}
+	var files []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			files = append(files, e.Name())
+		}
+	}
+	sort.Strings(files)
+	if len(files) == 0 {
+		return fmt.Errorf("testutil: no migrations found in %s", MigrationsDir())
+	}
+	for _, name := range files {
+		body, err := os.ReadFile(filepath.Join(MigrationsDir(), name))
+		if err != nil {
+			return err
+		}
+		if _, err := pool.Exec(ctx, string(body)); err != nil {
+			return fmt.Errorf("testutil: apply %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// TenantTables lists every RLS-protected table known so far. Wave-2 features
+// append their tables here so the isolation suite covers them automatically.
+var TenantTables = []string{
+	"organizations",
+	"memberships",
+	"invitations",
+	"subscriptions",
+	"activity_logs",
+	// wave 2 — categories (migration 0002)
+	"categories",
+	// wave 2 — products (migration 0003). product_categories is a join table
+	// between two tenant-owned entities and carries its own denormalized
+	// organization_id, so it needs its own policy and its own coverage here.
+	"products",
+	"product_categories",
+	// wave 2 — media (migration 0004). media_deletions is deliberately absent:
+	// it is the S3 garbage-collection outbox, holds only opaque storage keys,
+	// is never exposed through the API, and is read by a worker that has no
+	// tenant context to assume.
+	"product_images",
+}
+
+// LiveTenantTables returns the subset of TenantTables that actually exists in
+// the database, so the suite still passes before later migrations land.
+func LiveTenantTables(ctx context.Context, pool *pgxpool.Pool) ([]string, error) {
+	out := make([]string, 0, len(TenantTables))
+	for _, name := range TenantTables {
+		var exists bool
+		if err := pool.QueryRow(ctx, `select to_regclass($1) is not null`, name).Scan(&exists); err != nil {
+			return nil, err
+		}
+		if exists {
+			out = append(out, name)
+		}
+	}
+	return out, nil
+}
+
+// ---------------------------------------------------------------------------
+// Redis
+// ---------------------------------------------------------------------------
+
+// NewRedis starts a Redis container and returns a client.
+func NewRedis(t *testing.T) *redis.Client {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping container-backed test in -short mode")
+	}
+	ctx := context.Background()
+
+	container, err := tcredis.Run(ctx, "redis:7-alpine")
+	if err != nil {
+		t.Fatalf("testutil: start redis: %v", err)
+	}
+	t.Cleanup(func() { _ = container.Terminate(context.Background()) })
+
+	uri, err := container.ConnectionString(ctx)
+	if err != nil {
+		t.Fatalf("testutil: redis uri: %v", err)
+	}
+	opt, err := redis.ParseURL(uri)
+	if err != nil {
+		t.Fatalf("testutil: parse redis uri: %v", err)
+	}
+	client := redis.NewClient(opt)
+	t.Cleanup(func() { _ = client.Close() })
+
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Fatalf("testutil: ping redis: %v", err)
+	}
+	return client
+}
+
+// ---------------------------------------------------------------------------
+// Object storage
+// ---------------------------------------------------------------------------
+
+// ObjectStore is a live MinIO for one test binary. The media content-sniffing
+// path has to be tested against something that really stores and returns bytes
+// — that is the whole point of MED-T02 — so there is no fake here.
+type ObjectStore struct {
+	Endpoint  string // http://host:port
+	AccessKey string
+	SecretKey string
+	Bucket    string
+	Region    string
+}
+
+// NewMinIO starts MinIO and returns its connection details. The same image the
+// docker-compose local-development stack uses.
+func NewMinIO(t *testing.T) ObjectStore {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping container-backed test in -short mode")
+	}
+	ctx := context.Background()
+
+	container, err := tcminio.Run(ctx, "minio/minio:RELEASE.2024-12-18T13-15-44Z")
+	if err != nil {
+		t.Fatalf("testutil: start minio: %v", err)
+	}
+	t.Cleanup(func() { _ = container.Terminate(context.Background()) })
+
+	endpoint, err := container.ConnectionString(ctx)
+	if err != nil {
+		t.Fatalf("testutil: minio endpoint: %v", err)
+	}
+	return ObjectStore{
+		Endpoint:  "http://" + endpoint,
+		AccessKey: container.Username,
+		SecretKey: container.Password,
+		Bucket:    "product-images",
+		Region:    "us-east-1",
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Seed
+// ---------------------------------------------------------------------------
+
+// User is a seeded user.
+type User struct {
+	ID    uuid.UUID
+	Email string
+	Role  string
+}
+
+// Org is a seeded organization with one admin, one manager and one viewer.
+type Org struct {
+	ID      uuid.UUID
+	Name    string
+	Slug    string
+	Admin   User
+	Manager User
+	Viewer  User
+}
+
+// Users returns the three members in role order.
+func (o Org) Users() []User { return []User{o.Admin, o.Manager, o.Viewer} }
+
+// Seed is the two-org fixture ISO-T01..T07 and the RBAC matrix build on.
+type Seed struct {
+	A Org
+	B Org
+}
+
+// SeedTwoOrgs creates Org A and Org B, each with an admin, a manager and a
+// viewer, all with verified emails and the shared password below.
+const SeedPassword = "correct-battery-horse-42"
+
+// SeedTwoOrgs writes the fixture using the admin pool (RLS would otherwise
+// block cross-tenant setup) and returns the ids.
+func SeedTwoOrgs(t *testing.T, d *DB) Seed {
+	t.Helper()
+	ctx := context.Background()
+
+	// A real argon2id hash of SeedPassword, computed once by the auth package in
+	// tests that need login; seeded users get it injected by those tests.
+	seed := Seed{
+		A: seedOrg(t, ctx, d, "Org A", "org-a"),
+		B: seedOrg(t, ctx, d, "Org B", "org-b"),
+	}
+	return seed
+}
+
+func seedOrg(t *testing.T, ctx context.Context, d *DB, name, slug string) Org {
+	t.Helper()
+	org := Org{ID: uuid.New(), Name: name, Slug: slug}
+
+	if _, err := d.AdminPool.Exec(ctx,
+		`insert into organizations (id, name, slug) values ($1, $2, $3)`,
+		org.ID, name, slug); err != nil {
+		t.Fatalf("testutil: seed org %s: %v", name, err)
+	}
+	if _, err := d.AdminPool.Exec(ctx,
+		`insert into subscriptions (organization_id, plan, status) values ($1, 'pro', 'active')`,
+		org.ID); err != nil {
+		t.Fatalf("testutil: seed subscription %s: %v", name, err)
+	}
+
+	for _, role := range []string{"admin", "manager", "viewer"} {
+		u := User{ID: uuid.New(), Email: fmt.Sprintf("%s-%s@example.test", slug, role), Role: role}
+		if _, err := d.AdminPool.Exec(ctx, `
+			insert into users (id, email, full_name, email_verified_at)
+			values ($1, $2, $3, now())`, u.ID, u.Email, name+" "+role); err != nil {
+			t.Fatalf("testutil: seed user %s: %v", u.Email, err)
+		}
+		if _, err := d.AdminPool.Exec(ctx, `
+			insert into memberships (organization_id, user_id, role)
+			values ($1, $2, $3::member_role)`, org.ID, u.ID, role); err != nil {
+			t.Fatalf("testutil: seed membership %s: %v", u.Email, err)
+		}
+		switch role {
+		case "admin":
+			org.Admin = u
+		case "manager":
+			org.Manager = u
+		case "viewer":
+			org.Viewer = u
+		}
+	}
+
+	// One row in every remaining RLS table, so the ISO-T06 probe is never
+	// vacuous: a zero result there proves RLS rather than an empty table.
+	if _, err := d.AdminPool.Exec(ctx, `
+		insert into invitations (organization_id, email, role, token_hash, expires_at)
+		values ($1, $2, 'viewer', $3, now() + interval '7 days')`,
+		org.ID, "invitee-"+slug+"@example.test", "seed-token-hash-"+slug); err != nil {
+		t.Fatalf("testutil: seed invitation %s: %v", name, err)
+	}
+	if _, err := d.AdminPool.Exec(ctx, `
+		insert into activity_logs (organization_id, user_id, entity_type, entity_id, action)
+		values ($1, $2, 'organization', $1, 'created')`, org.ID, org.Admin.ID); err != nil {
+		t.Fatalf("testutil: seed activity log %s: %v", name, err)
+	}
+	// categories (migration 0002). Seeded only when the migration has run, so
+	// the fixture keeps working if the suite is ever pointed at 0001 alone.
+	var hasCategories bool
+	if err := d.AdminPool.QueryRow(ctx,
+		`select to_regclass('categories') is not null`).Scan(&hasCategories); err != nil {
+		t.Fatalf("testutil: probe categories: %v", err)
+	}
+	var seedCategory uuid.UUID
+	if hasCategories {
+		if err := d.AdminPool.QueryRow(ctx, `
+			insert into categories (organization_id, name, slug, depth, sort_order)
+			values ($1, $2, $3, 0, 0) returning id`,
+			org.ID, "Seed Category "+slug, "seed-category-"+slug).Scan(&seedCategory); err != nil {
+			t.Fatalf("testutil: seed category %s: %v", name, err)
+		}
+	}
+
+	// products + product_categories (migration 0003). Seeding BOTH matters:
+	// ISO-T06 proves RLS by asserting a zero result, and a zero result from an
+	// empty table proves nothing.
+	var hasProducts bool
+	if err := d.AdminPool.QueryRow(ctx,
+		`select to_regclass('products') is not null`).Scan(&hasProducts); err != nil {
+		t.Fatalf("testutil: probe products: %v", err)
+	}
+	if hasProducts {
+		var productID uuid.UUID
+		if err := d.AdminPool.QueryRow(ctx, `
+			insert into products (organization_id, name, sku, price, status, tags, created_by)
+			values ($1, $2, $3, 19.99, 'active', array['seed'], $4) returning id`,
+			org.ID, "Seed Product "+slug, "SEED-"+strings.ToUpper(slug), org.Admin.ID).Scan(&productID); err != nil {
+			t.Fatalf("testutil: seed product %s: %v", name, err)
+		}
+		if seedCategory != uuid.Nil {
+			if _, err := d.AdminPool.Exec(ctx, `
+				insert into product_categories (product_id, category_id, organization_id)
+				values ($1, $2, $3)`, productID, seedCategory, org.ID); err != nil {
+				t.Fatalf("testutil: seed product_categories %s: %v", name, err)
+			}
+		}
+
+		// product_images (migration 0004). Same reason as above: ISO-T06 proves
+		// RLS by asserting a zero result, and a zero result from an empty table
+		// proves nothing.
+		var hasImages bool
+		if err := d.AdminPool.QueryRow(ctx,
+			`select to_regclass('product_images') is not null`).Scan(&hasImages); err != nil {
+			t.Fatalf("testutil: probe product_images: %v", err)
+		}
+		if hasImages {
+			key := "orgs/" + org.ID.String() + "/img/seed-" + slug + "/orig.jpg"
+			if _, err := d.AdminPool.Exec(ctx, `
+				insert into product_images
+				    (organization_id, product_id, storage_key, url, alt_text, sort_order)
+				values ($1, $2, $3, $4, $5, 0)`,
+				org.ID, productID, key, "https://cdn.example.test/"+key,
+				"Seed image "+slug); err != nil {
+				t.Fatalf("testutil: seed product_images %s: %v", name, err)
+			}
+		}
+	}
+
+	return org
+}
+
+// SetPassword writes a pre-computed argon2id hash for a seeded user.
+func SetPassword(t *testing.T, d *DB, userID uuid.UUID, hash string) {
+	t.Helper()
+	if _, err := d.AdminPool.Exec(context.Background(),
+		`update users set password_hash = $2 where id = $1`, userID, hash); err != nil {
+		t.Fatalf("testutil: set password: %v", err)
+	}
+}
+
+// RawQueryAsApp runs a query on a fresh app_rw connection with NO tenant
+// variable set. This is the ISO-T06 probe: it must return zero rows.
+func RawQueryAsApp(ctx context.Context, d *DB, sql string, args ...any) (int, error) {
+	conn, err := pgx.Connect(ctx, d.AppDSN)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close(ctx)
+
+	var n int
+	if err := conn.QueryRow(ctx, sql, args...).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
