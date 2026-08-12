@@ -2,6 +2,7 @@ package product
 
 import (
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 
@@ -121,15 +122,25 @@ func ParseListQuery(r *http.Request) (ListQuery, error) {
 	}
 	out.Page, out.Limit = page.Page, page.Limit
 
+	return out, parseFilterValues(v, &out)
+}
+
+// parseFilterValues validates everything except page/limit.
+//
+// Split out of ParseListQuery so the CSV exporter can run the IDENTICAL parser
+// over a request body's filter object (product/seam.go). Two parsers would mean
+// an export silently covering a different set of rows than the list view that
+// launched it — exactly the divergence EXP-T01 exists to catch.
+func parseFilterValues(v url.Values, out *ListQuery) error {
 	out.Q = strings.TrimSpace(v.Get("q"))
 	if len(out.Q) > MaxQueryChars {
-		return out, fieldIssue("q", "too_long")
+		return fieldIssue("q", "too_long")
 	}
 
 	if raw := strings.TrimSpace(v.Get("category_id")); raw != "" {
 		id, err := uuid.Parse(raw)
 		if err != nil {
-			return out, fieldIssue("category_id", "invalid_uuid")
+			return fieldIssue("category_id", "invalid_uuid")
 		}
 		// Existence is enforced by the RLS-scoped EXISTS join, not by a
 		// pre-check: a pre-check would tell the caller whether a uuid exists
@@ -140,7 +151,7 @@ func ParseListQuery(r *http.Request) (ListQuery, error) {
 	if raw := strings.TrimSpace(v.Get("status")); raw != "" {
 		s := Status(raw)
 		if !s.Valid() {
-			return out, fieldIssue("status", "unsupported_value")
+			return fieldIssue("status", "unsupported_value")
 		}
 		out.Status = &s
 	}
@@ -154,13 +165,13 @@ func ParseListQuery(r *http.Request) (ListQuery, error) {
 			continue
 		}
 		if !decimalPattern.MatchString(raw) {
-			return out, fieldIssue(f.name, "unsupported_value")
+			return fieldIssue(f.name, "unsupported_value")
 		}
 		value := raw
 		*f.dst = &value
 	}
 	if out.PriceMin != nil && out.PriceMax != nil && decimalGreater(*out.PriceMin, *out.PriceMax) {
-		return out, fieldIssue("price_min", "too_large")
+		return fieldIssue("price_min", "too_large")
 	}
 
 	if raw := strings.TrimSpace(v.Get("tags")); raw != "" {
@@ -171,7 +182,7 @@ func ParseListQuery(r *http.Request) (ListQuery, error) {
 				continue
 			}
 			if len(t) > MaxTagChars {
-				return out, fieldIssue("tags", "too_long")
+				return fieldIssue("tags", "too_long")
 			}
 			if _, dup := seen[t]; dup {
 				continue
@@ -180,14 +191,11 @@ func ParseListQuery(r *http.Request) (ListQuery, error) {
 			out.Tags = append(out.Tags, t)
 		}
 		if len(out.Tags) > MaxTags {
-			return out, fieldIssue("tags", "too_long")
+			return fieldIssue("tags", "too_long")
 		}
 	}
 
-	if err := parseSort(strings.TrimSpace(v.Get("sort")), &out); err != nil {
-		return out, err
-	}
-	return out, nil
+	return parseSort(strings.TrimSpace(v.Get("sort")), out)
 }
 
 // parseSort resolves the sort parameter against the closed whitelist.
