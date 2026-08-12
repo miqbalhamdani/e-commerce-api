@@ -1,0 +1,20 @@
+{
+  "id": "{{EVENT_ID}}",
+  "object": "event",
+  "api_version": "2025-08-27.basil",
+  "created": 1767398400,
+  "livemode": false,
+  "pending_webhooks": 1,
+  "type": "customer.subscription.deleted",
+  "request": { "id": null, "idempotency_key": null },
+  "data": {
+    "object": {
+      "id": "{{SUB_ID}}",
+      "object": "subscription",
+      "customer": "{{CUSTOMER_ID}}",
+      "status": "canceled",
+      "cancel_at_period_end": false,
+      "metadata": { "organization_id": "{{ORG_ID}}" }
+    }
+  }
+}

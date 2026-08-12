@@ -1,0 +1,21 @@
+{
+  "id": "{{EVENT_ID}}",
+  "object": "event",
+  "api_version": "2025-08-27.basil",
+  "created": 1767484800,
+  "livemode": false,
+  "pending_webhooks": 1,
+  "type": "invoice.payment_failed",
+  "request": { "id": null, "idempotency_key": null },
+  "data": {
+    "object": {
+      "id": "in_test_fixture",
+      "object": "invoice",
+      "customer": "{{CUSTOMER_ID}}",
+      "subscription": "{{SUB_ID}}",
+      "attempt_count": 1,
+      "status": "open",
+      "metadata": {}
+    }
+  }
+}

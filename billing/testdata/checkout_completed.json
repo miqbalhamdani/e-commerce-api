@@ -1,0 +1,25 @@
+{
+  "id": "{{EVENT_ID}}",
+  "object": "event",
+  "api_version": "2025-08-27.basil",
+  "created": 1767225600,
+  "livemode": false,
+  "pending_webhooks": 1,
+  "type": "checkout.session.completed",
+  "request": { "id": null, "idempotency_key": null },
+  "data": {
+    "object": {
+      "id": "{{SESSION_ID}}",
+      "object": "checkout.session",
+      "client_reference_id": "{{ORG_ID}}",
+      "customer": "{{CUSTOMER_ID}}",
+      "subscription": "{{SUB_ID}}",
+      "mode": "subscription",
+      "payment_status": "paid",
+      "status": "complete",
+      "currency": "usd",
+      "amount_total": 1900,
+      "metadata": { "organization_id": "{{ORG_ID}}", "plan": "starter" }
+    }
+  }
+}
