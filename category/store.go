@@ -8,10 +8,29 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/escape/e-commerce-api/activity"
+	"github.com/escape/e-commerce-api/dashboard"
 	"github.com/escape/e-commerce-api/db"
 	"github.com/escape/e-commerce-api/plan"
 	"github.com/escape/e-commerce-api/web"
 )
+
+// invalidateCounts drops the dashboard's cached catalog counts for this
+// request's organization.
+//
+// ALWAYS after db.WithTenantTx has RETURNED, and only when it returned no
+// error. Deleting the key inside the transaction would let a concurrent reader
+// repopulate the pre-commit value and pin it for a full TTL. Best effort — a
+// Redis failure never fails a mutation that already committed.
+//
+// Only Create and Delete change totals.categories. Update, Reorder and the link
+// operations move no count, so they do not call this.
+func invalidateCounts(ctx context.Context) {
+	org, ok := db.OrgFrom(ctx)
+	if !ok {
+		return
+	}
+	_ = dashboard.InvalidateCounts(ctx, org)
+}
 
 // Store is the SQL layer. It holds a pool and nothing else — there is no second
 // implementation, so there is no interface.
@@ -189,7 +208,7 @@ func hasProductCategories(ctx context.Context, tx pgx.Tx) (bool, error) {
 // Create inserts a category. depth and sort_order are store-maintained and slug
 // is server-generated; none of the three is accepted from the client.
 func (s *Store) Create(ctx context.Context, in CreateInput) (*Category, error) {
-	return db.WithTenantTx(ctx, s.pool, func(tx pgx.Tx) (*Category, error) {
+	created, err := db.WithTenantTx(ctx, s.pool, func(tx pgx.Tx) (*Category, error) {
 		// Inside the insert transaction, before the INSERT.
 		if err := plan.CheckLimit(ctx, tx, plan.ResourceCategories); err != nil {
 			return nil, err
@@ -230,6 +249,11 @@ func (s *Store) Create(ctx context.Context, in CreateInput) (*Category, error) {
 		}
 		return &c, nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	invalidateCounts(ctx)
+	return created, nil
 }
 
 // resolveParent is the most security-relevant routine in the feature, which is
@@ -544,7 +568,11 @@ func (s *Store) Delete(ctx context.Context, id uuid.UUID, strategy DeleteStrateg
 				"product_count": {Old: productCount, New: 0},
 			})
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	invalidateCounts(ctx)
+	return nil
 }
 
 func directProductCount(ctx context.Context, tx pgx.Tx, id uuid.UUID) (int, error) {

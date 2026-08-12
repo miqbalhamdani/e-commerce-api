@@ -12,10 +12,27 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/escape/e-commerce-api/activity"
+	"github.com/escape/e-commerce-api/dashboard"
 	"github.com/escape/e-commerce-api/db"
 	"github.com/escape/e-commerce-api/plan"
 	"github.com/escape/e-commerce-api/web"
 )
+
+// invalidateCounts drops the dashboard's cached catalog counts for this
+// request's organization.
+//
+// ALWAYS after db.WithTenantTx has RETURNED, and only when it returned no
+// error. Deleting the key inside the transaction would let a concurrent reader
+// repopulate the pre-commit value and pin it for a full TTL; deleting it on a
+// path that then rolled back would just be a wasted round trip. Best effort —
+// a Redis failure never fails a mutation that already committed.
+func invalidateCounts(ctx context.Context) {
+	org, ok := db.OrgFrom(ctx)
+	if !ok {
+		return
+	}
+	_ = dashboard.InvalidateCounts(ctx, org)
+}
 
 // Store is the data layer. Every exported method opens exactly one
 // db.WithTenantTx; handlers hold a *Store and never see pgx.
@@ -120,7 +137,7 @@ func (s *Store) Get(ctx context.Context, id uuid.UUID) (Product, error) {
 // Create inserts a product, links its categories and images and writes the
 // activity entry, all or nothing inside one transaction.
 func (s *Store) Create(ctx context.Context, in CreateInput) (Product, error) {
-	return db.WithTenantTx(ctx, s.pool, func(tx pgx.Tx) (Product, error) {
+	p, err := db.WithTenantTx(ctx, s.pool, func(tx pgx.Tx) (Product, error) {
 		// Inside the insert transaction, before the INSERT.
 		if err := plan.CheckLimit(ctx, tx, plan.ResourceProducts); err != nil {
 			return Product{}, err
@@ -141,6 +158,11 @@ func (s *Store) Create(ctx context.Context, in CreateInput) (Product, error) {
 		}
 		return hydrateOne(ctx, tx, id)
 	})
+	if err != nil {
+		return Product{}, err
+	}
+	invalidateCounts(ctx)
+	return p, nil
 }
 
 func insertProduct(ctx context.Context, tx pgx.Tx, in CreateInput) (uuid.UUID, error) {
@@ -204,7 +226,7 @@ func skuOwner(ctx context.Context, tx pgx.Tx, sku string) (uuid.UUID, bool, erro
 // exactly the transition that is written. An empty diff writes no activity row,
 // which keeps "updated" noise out of the log on a no-op save.
 func (s *Store) Update(ctx context.Context, id uuid.UUID, in UpdateInput) (Product, error) {
-	return db.WithTenantTx(ctx, s.pool, func(tx pgx.Tx) (Product, error) {
+	after, err := db.WithTenantTx(ctx, s.pool, func(tx pgx.Tx) (Product, error) {
 		before, err := loadForUpdate(ctx, tx, id)
 		if err != nil {
 			return Product{}, err
@@ -252,6 +274,17 @@ func (s *Store) Update(ctx context.Context, id uuid.UUID, in UpdateInput) (Produ
 		}
 		return after, nil
 	})
+	if err != nil {
+		return Product{}, err
+	}
+	// Only a status change moves a number on the dashboard: the totals count
+	// every row regardless, and products_by_status is the only block a rename
+	// or a price edit cannot affect. Invalidating on every PATCH would be
+	// correct but would churn the key for edits that change nothing.
+	if in.Status.Set {
+		invalidateCounts(ctx)
+	}
+	return after, nil
 }
 
 // buildUpdate turns the optional fields into SET fragments. Every column name
@@ -333,7 +366,11 @@ func (s *Store) Delete(ctx context.Context, id uuid.UUID) error {
 		}
 		return struct{}{}, nil
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	invalidateCounts(ctx)
+	return nil
 }
 
 func recordDeleted(ctx context.Context, tx pgx.Tx, p Product) error {
@@ -354,7 +391,7 @@ func recordDeleted(ctx context.Context, tx pgx.Tx, p Product) error {
 // copy. Deleting the original's images must therefore not delete the
 // underlying object — that lifecycle rule belongs to the media feature.
 func (s *Store) Duplicate(ctx context.Context, id uuid.UUID) (Product, error) {
-	return db.WithTenantTx(ctx, s.pool, func(tx pgx.Tx) (Product, error) {
+	copied, err := db.WithTenantTx(ctx, s.pool, func(tx pgx.Tx) (Product, error) {
 		// A duplicate is a create.
 		if err := plan.CheckLimit(ctx, tx, plan.ResourceProducts); err != nil {
 			return Product{}, err
@@ -420,6 +457,11 @@ func (s *Store) Duplicate(ctx context.Context, id uuid.UUID) (Product, error) {
 		}
 		return hydrateOne(ctx, tx, newID)
 	})
+	if err != nil {
+		return Product{}, err
+	}
+	invalidateCounts(ctx)
+	return copied, nil
 }
 
 // dedupeSKU picks the first free SKU of the form <base>-copy, <base>-copy-2,
@@ -499,7 +541,7 @@ func truncate(s string, max int) string {
 // distinguished the two would be a tenant-membership oracle at 500 ids per
 // request.
 func (s *Store) Bulk(ctx context.Context, in BulkInput) (BulkResult, error) {
-	return db.WithTenantTx(ctx, s.pool, func(tx pgx.Tx) (BulkResult, error) {
+	out, err := db.WithTenantTx(ctx, s.pool, func(tx pgx.Tx) (BulkResult, error) {
 		out := BulkResult{Errors: []BulkItemError{}}
 
 		// assign/remove_category resolve the target ONCE, through the same
@@ -527,6 +569,16 @@ func (s *Store) Bulk(ctx context.Context, in BulkInput) (BulkResult, error) {
 		}
 		return out, nil
 	})
+	if err != nil {
+		return BulkResult{}, err
+	}
+	// Once, for the whole batch, not per item — and unconditionally, because
+	// set_status and delete both move counts and a partial success still moved
+	// them.
+	if out.Succeeded > 0 {
+		invalidateCounts(ctx)
+	}
+	return out, nil
 }
 
 func (s *Store) bulkOne(ctx context.Context, tx pgx.Tx, in BulkInput, id uuid.UUID) error {
