@@ -117,6 +117,14 @@ func (r *RecordingMailer) SendPasswordReset(_ context.Context, to, fullName, tok
 	return r.record("reset", to, fullName, token)
 }
 
+// SendInvitation captures the third mail kind. The org feature enqueues these,
+// and its integration tests read the plaintext token back out of the recording
+// the same way the verification tests do. FullName carries the organization
+// name here, which is what the invitation template renders.
+func (r *RecordingMailer) SendInvitation(_ context.Context, to, orgName, token string) error {
+	return r.record("invitation", to, orgName, token)
+}
+
 // Last returns the most recent message of the given kind.
 func (r *RecordingMailer) Last(kind string) (RecordedMail, bool) {
 	r.mu.Lock()

@@ -26,11 +26,26 @@ type OrgDTO struct {
 }
 
 // SubscriptionDTO is the subscription block.
+//
+// GraceEndsAt is past_due_since + PastDueGrace, and null unless status is
+// past_due. It lives on the SESSION rather than on GET /billing because the
+// past-due banner renders for EVERY role on EVERY page while /billing is
+// admin-only: a viewer must see the banner, and a viewer must never call
+// /billing. Without it the banner cannot tell "3 days left" from "already
+// read-only", and those need different copy — the second is a statement of
+// fact, the first a warning.
 type SubscriptionDTO struct {
 	Plan             string     `json:"plan"`
 	Status           string     `json:"status"`
 	CurrentPeriodEnd *time.Time `json:"current_period_end"`
+	GraceEndsAt      *time.Time `json:"grace_ends_at"`
 }
+
+// PastDueGrace is how long a past_due organization keeps write access. It
+// mirrors web.TenantConfig.PastDueGrace and is set once from configuration by
+// server.New, so the countdown the banner renders can never disagree with the
+// moment web.ReadOnlyGuard actually starts refusing writes.
+var PastDueGrace = 7 * 24 * time.Hour
 
 // OrgSummary is one entry of the org switcher list.
 type OrgSummary struct {

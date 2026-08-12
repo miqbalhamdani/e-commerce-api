@@ -46,7 +46,13 @@ func (h *Handler) MountPublic(r chi.Router) {
 func (h *Handler) MountSession(r chi.Router) {
 	r.Get("/auth/me", h.Me)
 	r.Post("/auth/logout", h.Logout)
-	r.Post("/invitations/accept", h.AcceptInvite)
+	// POST /invitations/accept is NOT mounted here. It is owned by the org
+	// feature, which mounts it in a session-only group WITHOUT web.Tenant: the
+	// accepting user is scoped to a different organization or to none, so
+	// resolving a tenant first would either 401 them or put the wrong
+	// organization in the context while the store writes to the inviting one.
+	// AcceptInvite below is kept for the signup-time path's sibling logic and
+	// for direct use in tests; the route itself must not be double-mounted.
 	r.Post("/onboarding/organization", h.CreateOrganization)
 }
 

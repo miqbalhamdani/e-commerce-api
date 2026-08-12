@@ -178,10 +178,16 @@ func (s *Store) Signup(ctx context.Context, in SignupInput) (*SignupResult, erro
 			if invite != nil {
 				joined = true
 				role = invite.Role
-				// The inviting org must have room for another member.
-				if err := plan.CheckLimit(ctx, tx, plan.ResourceUsers); err != nil {
-					return nil, err
-				}
+				// Consume the invitation BEFORE checking the seat quota.
+				//
+				// A pending invitation occupies a seat (org/store.go registers
+				// that count), so claiming it first removes it from the tally
+				// and CheckLimit then measures "members, excluding me" against
+				// the limit. The reverse order double-counts this very signup
+				// and 402s every legitimate invited registration on a
+				// full-but-legal organization. Both statements are in the same
+				// transaction, so a 402 still rolls the acceptance back and the
+				// invitation stays pending.
 				var accepted *bool
 				if err := tx.QueryRow(ctx, `select accept_invitation($1)`, invite.ID).Scan(&accepted); err != nil {
 					if db.IsNoRows(err) {
@@ -193,6 +199,10 @@ func (s *Store) Signup(ctx context.Context, in SignupInput) (*SignupResult, erro
 				if accepted == nil || !*accepted {
 					return nil, web.Conflict("That invitation is no longer valid.",
 						[]web.FieldIssue{{Field: "invitation_token", Issue: "invalid_or_expired"}})
+				}
+				// The inviting org must have room for another member.
+				if err := plan.CheckLimit(ctx, tx, plan.ResourceUsers); err != nil {
+					return nil, err
 				}
 				if err := tx.QueryRow(ctx, `
 					select id, name, slug::text, logo_url from organizations where id = $1`, orgID).
@@ -882,22 +892,23 @@ func (s *Store) Me(ctx context.Context, userID, orgID uuid.UUID) (*MeResponse, e
 	}
 
 	type orgData struct {
-		org  OrgDTO
-		sub  SubscriptionDTO
-		role string
+		org          OrgDTO
+		sub          SubscriptionDTO
+		pastDueSince *time.Time
+		role         string
 	}
 	data, err := db.WithTenantTxAs(ctx, s.pool, orgID, userID, func(tx pgx.Tx) (orgData, error) {
 		var d orgData
 		err := tx.QueryRow(ctx, `
 			select o.id, o.name, o.slug::text, o.logo_url,
 			       coalesce(s.plan::text, 'free'), coalesce(s.status::text, 'active'),
-			       s.current_period_end,
+			       s.current_period_end, s.past_due_since,
 			       resolve_membership($2::uuid, $1::uuid)::text
 			  from organizations o
 			  left join subscriptions s on s.organization_id = o.id
 			 where o.id = $1::uuid`, orgID, userID).
 			Scan(&d.org.ID, &d.org.Name, &d.org.Slug, &d.org.LogoURL,
-				&d.sub.Plan, &d.sub.Status, &d.sub.CurrentPeriodEnd, &d.role)
+				&d.sub.Plan, &d.sub.Status, &d.sub.CurrentPeriodEnd, &d.pastDueSince, &d.role)
 		return d, err
 	})
 	if err != nil {
@@ -908,6 +919,14 @@ func (s *Store) Me(ctx context.Context, userID, orgID uuid.UUID) (*MeResponse, e
 	}
 	out.Organization = &data.org
 	out.Subscription = data.sub
+	if data.sub.Status == "past_due" && data.pastDueSince != nil {
+		grace := PastDueGrace
+		if grace <= 0 {
+			grace = 7 * 24 * time.Hour
+		}
+		endsAt := data.pastDueSince.Add(grace)
+		out.Subscription.GraceEndsAt = &endsAt
+	}
 	out.Role = web.Role(data.role)
 	return out, nil
 }
@@ -963,9 +982,9 @@ func (s *Store) AcceptInvite(ctx context.Context, userID uuid.UUID, rawToken str
 	}
 
 	return db.WithTenantTxAs(ctx, s.pool, invite.OrgID, userID, func(tx pgx.Tx) (*OrgDTO, error) {
-		if err := plan.CheckLimit(ctx, tx, plan.ResourceUsers); err != nil {
-			return nil, err
-		}
+		// Claim the invitation BEFORE the quota check: a pending invitation
+		// occupies a seat, so consuming it first is what stops a legitimate
+		// acceptance 402ing on a full-but-legal organization. See Signup.
 		var accepted *bool
 		if err := tx.QueryRow(ctx, `select accept_invitation($1)`, invite.ID).Scan(&accepted); err != nil {
 			return nil, err
@@ -973,6 +992,9 @@ func (s *Store) AcceptInvite(ctx context.Context, userID uuid.UUID, rawToken str
 		if accepted == nil || !*accepted {
 			return nil, web.Conflict("That invitation is no longer valid.",
 				map[string]string{"issue": "invalid_or_expired"})
+		}
+		if err := plan.CheckLimit(ctx, tx, plan.ResourceUsers); err != nil {
+			return nil, err
 		}
 		if _, err := tx.Exec(ctx, `
 			insert into memberships (organization_id, user_id, role) values ($1, $2, $3)
