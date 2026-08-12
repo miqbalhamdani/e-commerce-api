@@ -161,6 +161,20 @@ var TenantTables = []string{
 	// is never exposed through the API, and is read by a worker that has no
 	// tenant context to assume.
 	"product_images",
+	// wave 3 — csv import/export (migration 0005). All three are RLS-protected:
+	// import_job_errors did NOT follow media_deletions in opting out, because
+	// its worker always has a tenant (auth.RunAsTenant) and its rows are served
+	// to users through the error report and the inline preview.
+	"import_jobs",
+	"import_job_errors",
+	"export_jobs",
+	// wave 3 — billing (migration 0006). billing_events IS tenant-owned: the
+	// organization is resolved from the VERIFIED event before the insert, and
+	// every write runs inside db.WithTenantTxAs, so the standard policy applies
+	// unchanged. It did not follow media_deletions in opting out — a Stripe
+	// event arriving before we know the org is a fact about the RESOLUTION step
+	// (billing_org_for_customer, SECURITY DEFINER), not about the write.
+	"billing_events",
 }
 
 // LiveTenantTables returns the subset of TenantTables that actually exists in
@@ -415,6 +429,82 @@ func seedOrg(t *testing.T, ctx context.Context, d *DB, name, slug string) Org {
 				"Seed image "+slug); err != nil {
 				t.Fatalf("testutil: seed product_images %s: %v", name, err)
 			}
+		}
+	}
+
+	// import_jobs / import_job_errors / export_jobs (migration 0005). Same
+	// reason as everything above: ISO-T06 proves RLS by asserting a zero result,
+	// and a zero result from an empty table proves nothing. The import job is
+	// seeded in a TERMINAL state so it does not consume one of the five
+	// concurrent-job slots in tests that then create their own jobs.
+	var hasJobs bool
+	if err := d.AdminPool.QueryRow(ctx,
+		`select to_regclass('import_jobs') is not null`).Scan(&hasJobs); err != nil {
+		t.Fatalf("testutil: probe import_jobs: %v", err)
+	}
+	if hasJobs {
+		var importJobID uuid.UUID
+		if err := d.AdminPool.QueryRow(ctx, `
+			insert into import_jobs
+			    (organization_id, created_by, source_file_key, source_filename,
+			     column_mapping, options, status, total_rows, processed_rows,
+			     success_rows, created_rows, error_rows, error_count, finished_at)
+			values ($1, $2, $3, $4, $5::jsonb, $6::jsonb, 'completed_with_errors',
+			        2, 2, 1, 1, 1, 1, now())
+			returning id`,
+			org.ID, org.Admin.ID,
+			"orgs/"+org.ID.String()+"/imports/seedseedseedseedseed1.csv",
+			"seed-"+slug+".csv",
+			`{"SKU":"sku","Name":"name"}`,
+			`{"update_existing_by_sku":true,"create_missing_categories":false}`,
+		).Scan(&importJobID); err != nil {
+			t.Fatalf("testutil: seed import_jobs %s: %v", name, err)
+		}
+		if _, err := d.AdminPool.Exec(ctx, `
+			insert into import_job_errors
+			    (organization_id, import_job_id, row_number, column_name, field,
+			     value, issue, message, sku)
+			values ($1, $2, 3, 'Price', 'price', '-2', 'invalid_number',
+			        'Price must be a number with at most 2 decimal places.', $3)`,
+			org.ID, importJobID, "SEED-"+strings.ToUpper(slug)); err != nil {
+			t.Fatalf("testutil: seed import_job_errors %s: %v", name, err)
+		}
+		if _, err := d.AdminPool.Exec(ctx, `
+			insert into export_jobs
+			    (organization_id, created_by, filters, status, file_key, file_bytes,
+			     row_count, finished_at)
+			values ($1, $2, $3::jsonb, 'completed', $4, 128, 1, now())`,
+			org.ID, org.Admin.ID, `{"status":"active"}`,
+			"orgs/"+org.ID.String()+"/exports/seed/products-seed.csv"); err != nil {
+			t.Fatalf("testutil: seed export_jobs %s: %v", name, err)
+		}
+	}
+
+	// billing_events (migration 0006). Same reason as everything above: ISO-T06
+	// proves RLS by asserting a zero result, and a zero result from an empty
+	// table proves nothing. The seeded subscription also gets a Stripe customer
+	// id so billing_org_for_customer has something to resolve.
+	var hasBillingEvents bool
+	if err := d.AdminPool.QueryRow(ctx,
+		`select to_regclass('billing_events') is not null`).Scan(&hasBillingEvents); err != nil {
+		t.Fatalf("testutil: probe billing_events: %v", err)
+	}
+	if hasBillingEvents {
+		if _, err := d.AdminPool.Exec(ctx, `
+			update subscriptions
+			   set stripe_customer_id = $2, stripe_subscription_id = $3
+			 where organization_id = $1`,
+			org.ID, "cus_seed_"+slug, "sub_seed_"+slug); err != nil {
+			t.Fatalf("testutil: seed stripe ids %s: %v", name, err)
+		}
+		if _, err := d.AdminPool.Exec(ctx, `
+			insert into billing_events
+			    (event_id, organization_id, type, stripe_created_at, payload_digest,
+			     applied_plan, applied_status)
+			values ($1, $2, 'customer.subscription.updated', now(), $3, 'pro', 'active')`,
+			"evt_seed_"+slug, org.ID,
+			"0000000000000000000000000000000000000000000000000000000000000000"); err != nil {
+			t.Fatalf("testutil: seed billing_events %s: %v", name, err)
 		}
 	}
 

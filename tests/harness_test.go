@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,14 +17,28 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/escape/e-commerce-api/auth"
+	"github.com/escape/e-commerce-api/billing"
+	"github.com/escape/e-commerce-api/exporter"
+	"github.com/escape/e-commerce-api/importer"
 	"github.com/escape/e-commerce-api/internal/config"
+	"github.com/escape/e-commerce-api/internal/objstore"
 	"github.com/escape/e-commerce-api/internal/server"
 	"github.com/escape/e-commerce-api/internal/testutil"
 	"github.com/escape/e-commerce-api/media"
+	"github.com/escape/e-commerce-api/plan"
 	"github.com/escape/e-commerce-api/web"
 )
 
 const testPassword = "a-long-enough-passphrase"
+
+// Billing test constants. The webhook secret is used to sign the recorded event
+// fixtures through the real, unmodified verification path — there is no
+// test-only branch that skips verification.
+const (
+	testWebhookSecret = "whsec_integration_test_secret"
+	testPriceStarter  = "price_test_starter"
+	testPricePro      = "price_test_pro"
+)
 
 type harness struct {
 	t      *testing.T
@@ -36,12 +51,50 @@ type harness struct {
 	origin string
 
 	// Media, populated only when harnessOpts.withMedia is set.
-	objects     testutil.ObjectStore
+	minio       testutil.ObjectStore
 	storage     *media.Storage
 	mediaStore  *media.Store
 	mediaWorker *media.Worker
 	asynq       *asynq.Client
 	inspector   *asynq.Inspector
+
+	// CSV import/export, populated only when harnessOpts.withCSV is set.
+	objects      *objstore.Store
+	importStore  *importer.Store
+	importWorker *importer.Worker
+	exportStore  *exporter.Store
+	exportWorker *exporter.Worker
+	slots        *importer.Slots
+
+	// Billing, populated only when harnessOpts.withBilling is set. The Stripe
+	// client is always the stub: the webhook re-fetches the authoritative
+	// object, so an integration test that feeds a recorded fixture must stub
+	// GetSubscription.
+	stripe        *billing.StubClient
+	billingStore  *billing.Store
+	billingWorker *billing.Worker
+	billingSecret string
+	// billingNow is the store's clock. Advancing it is how BIL-T04 crosses a
+	// seven-day grace window without sleeping for a week.
+	billingNow *fakeClock
+}
+
+// fakeClock is a settable clock shared with billing.Store.SetClock.
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
 }
 
 type harnessOpts struct {
@@ -51,6 +104,11 @@ type harnessOpts struct {
 	// withMedia starts MinIO and mounts the media routes. Off by default so the
 	// suites that do not need object storage do not pay for the container.
 	withMedia bool
+	// withCSV starts MinIO and mounts the import/export routes and workers.
+	withCSV bool
+	// withBilling mounts the billing routes and the public Stripe webhook,
+	// backed by the stub Stripe client. No object storage is needed.
+	withBilling bool
 }
 
 func newHarness(t *testing.T, opts ...harnessOpts) *harness {
@@ -68,6 +126,8 @@ func newHarness(t *testing.T, opts ...harnessOpts) *harness {
 			o.mailLimit = opts[0].mailLimit
 		}
 		o.withMedia = opts[0].withMedia
+		o.withCSV = opts[0].withCSV
+		o.withBilling = opts[0].withBilling
 	}
 
 	d := testutil.NewDB(t)
@@ -105,18 +165,19 @@ func newHarness(t *testing.T, opts ...harnessOpts) *harness {
 
 	deps := server.Deps{
 		Config: cfg, Pool: d.Pool, Redis: rdb, Codec: codec, Store: store, Auth: handler,
+		InviteMailer: mailer,
 	}
 
-	if o.withMedia {
-		h.objects = testutil.NewMinIO(t)
+	if o.withMedia || o.withCSV {
+		h.minio = testutil.NewMinIO(t)
 
 		// MinIO offers no SSE-S3 out of the box, so the presign policy pins
 		// everything except encryption here. Production keeps AES256.
 		storage, err := media.NewStorage(media.StorageConfig{
-			Bucket: h.objects.Bucket, Region: h.objects.Region,
-			Endpoint: h.objects.Endpoint, PathStyle: true,
-			AccessKey: h.objects.AccessKey, SecretKey: h.objects.SecretKey,
-			CDNBaseURL: h.objects.Endpoint + "/" + h.objects.Bucket,
+			Bucket: h.minio.Bucket, Region: h.minio.Region,
+			Endpoint: h.minio.Endpoint, PathStyle: true,
+			AccessKey: h.minio.AccessKey, SecretKey: h.minio.SecretKey,
+			CDNBaseURL: h.minio.Endpoint + "/" + h.minio.Bucket,
 			SSE:        "",
 			PresignTTL: 5 * time.Minute,
 		})
@@ -140,9 +201,74 @@ func newHarness(t *testing.T, opts ...harnessOpts) *harness {
 			Client: h.asynq, Concurrency: 2,
 		})
 
-		deps.Media = media.NewHandler(h.mediaStore, storage,
-			media.NewIntents(rdb), h.asynq, web.NewLimiter(rdb))
-		deps.MediaCDNHost = storage.CDNHost()
+		if o.withMedia {
+			deps.Media = media.NewHandler(h.mediaStore, storage,
+				media.NewIntents(rdb), h.asynq, web.NewLimiter(rdb))
+			deps.MediaCDNHost = storage.CDNHost()
+		}
+	}
+
+	if o.withCSV {
+		// CSV gets its own object-storage client, not media's: six of media's
+		// seven presign policy knobs differ and its pending/->promote step does
+		// not apply. Only the generic S3 mechanics are shared.
+		objects, err := objstore.New(objstore.Config{
+			Bucket: h.minio.Bucket, Region: h.minio.Region,
+			Endpoint: h.minio.Endpoint, PathStyle: true,
+			AccessKey: h.minio.AccessKey, SecretKey: h.minio.SecretKey,
+			SSE: "", // MinIO ships without SSE-S3; production pins AES256.
+		})
+		if err != nil {
+			t.Fatalf("objstore: %v", err)
+		}
+		h.objects = objects
+		h.slots = importer.NewSlots(rdb)
+		h.importStore = importer.NewStore(d.Pool)
+		h.exportStore = exporter.NewStore(d.Pool)
+
+		// The workers are registered against a THROWAWAY mux: the tests drive
+		// their handlers directly rather than running an asynq server, so a job
+		// runs exactly when the test says it does.
+		h.importWorker = importer.RegisterTasks(asynq.NewServeMux(), importer.Deps{
+			Pool: d.Pool, Store: h.importStore, Objects: objects,
+			Client: h.asynq, Slots: h.slots, Concurrency: 2,
+		})
+		h.exportWorker = exporter.RegisterTasks(asynq.NewServeMux(), exporter.Deps{
+			Pool: d.Pool, Store: h.exportStore, Objects: objects,
+			Client: h.asynq, Slots: h.slots, Concurrency: 2,
+		})
+		h.importWorker.OnStuckExport(h.exportWorker.ReapHook())
+
+		deps.Importer = importer.NewHandler(h.importStore, objects,
+			importer.NewIntents(rdb), h.slots, h.asynq, web.NewLimiter(rdb))
+		deps.Exporter = exporter.NewHandler(h.exportStore, objects,
+			h.slots, h.asynq, web.NewLimiter(rdb))
+	}
+
+	if o.withBilling {
+		prices, err := billing.NewPriceMap(map[plan.Code]string{
+			plan.CodeStarter: testPriceStarter,
+			plan.CodePro:     testPricePro,
+		})
+		if err != nil {
+			t.Fatalf("billing price map: %v", err)
+		}
+		h.stripe = billing.NewStubClient()
+		h.billingSecret = testWebhookSecret
+		h.billingNow = &fakeClock{t: time.Now().UTC()}
+		h.billingStore = billing.NewStore(d.Pool, prices, cfg.PastDueGrace)
+		h.billingStore.SetClock(h.billingNow.Now)
+		// A THROWAWAY mux, as elsewhere in this harness: the test drives the
+		// reconciler directly rather than running an asynq server, so a sweep
+		// runs exactly when the test says it does.
+		h.billingWorker = billing.RegisterTasks(asynq.NewServeMux(), billing.Deps{
+			Store: h.billingStore, Client: h.stripe,
+		})
+		deps.Billing = billing.NewHandler(h.billingStore, h.stripe, prices, billing.Config{
+			AppBaseURL:     srv.URL,
+			WebhookSecrets: []string{testWebhookSecret},
+			OrgRateLimit:   1000,
+		}, web.NewLimiter(rdb))
 	}
 
 	srv.Config.Handler = server.New(deps)
@@ -257,6 +383,32 @@ func (h *harness) doWith(method, path string, body any, mutate func(*http.Reques
 	resp, err := h.client.Do(req)
 	if err != nil {
 		h.t.Fatalf("%s %s: %v", method, path, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	return response{Status: resp.StatusCode, Body: raw, Headers: resp.Header}
+}
+
+// postRaw issues a request with NO cookie jar, NO Origin and NO CSRF header —
+// exactly what Stripe's servers send. It is how the webhook tests prove the
+// route is reachable without a session and without CSRF, and that its only
+// gate is the signature.
+func (h *harness) postRaw(path string, body []byte, headers map[string]string) response {
+	h.t.Helper()
+
+	req, err := http.NewRequest(http.MethodPost, h.srv.URL+path, bytes.NewReader(body))
+	if err != nil {
+		h.t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+
+	// A bare client: no jar, so no session and no CSRF cookie can leak in.
+	resp, err := (&http.Client{}).Do(req)
+	if err != nil {
+		h.t.Fatalf("POST %s: %v", path, err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)

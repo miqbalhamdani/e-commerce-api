@@ -16,9 +16,14 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/escape/e-commerce-api/auth"
+	"github.com/escape/e-commerce-api/billing"
 	"github.com/escape/e-commerce-api/db"
+	"github.com/escape/e-commerce-api/exporter"
+	"github.com/escape/e-commerce-api/importer"
 	"github.com/escape/e-commerce-api/internal/config"
+	"github.com/escape/e-commerce-api/internal/objstore"
 	"github.com/escape/e-commerce-api/media"
+	"github.com/escape/e-commerce-api/plan"
 )
 
 func main() {
@@ -81,6 +86,54 @@ func run() error {
 			Pool: pool, Store: media.NewStore(pool), Storage: storage,
 			Client: asynqClient, Concurrency: 4,
 		})
+
+		// Wave 3 — CSV import/export. One line per feature; the task logic lives
+		// in the feature's own package.
+		objects, err := objstore.New(objstore.Config{
+			Bucket: cfg.Storage.Bucket, Region: cfg.Storage.Region,
+			Endpoint: cfg.Storage.Endpoint, AccessKey: cfg.Storage.AccessKey,
+			SecretKey: cfg.Storage.SecretKey, PathStyle: cfg.Storage.PathStyle,
+			SSE: cfg.Storage.SSE,
+		})
+		if err != nil {
+			return err
+		}
+		slots := importer.NewSlots(rdb)
+		importWorker := importer.RegisterTasks(mux, importer.Deps{
+			Pool: pool, Objects: objects, Client: asynqClient,
+			Slots: slots, Concurrency: 4,
+		})
+		exportWorker := exporter.RegisterTasks(mux, exporter.Deps{
+			Pool: pool, Objects: objects, Client: asynqClient,
+			Slots: slots, Concurrency: 2,
+		})
+		// One sweeper covers both features. The hook keeps the dependency
+		// direction exporter -> importer rather than a mutual import.
+		importWorker.OnStuckExport(exportWorker.ReapHook())
+	}
+
+	// Wave 3 — billing reconciliation. The hourly sweep is the safety net that
+	// makes webhook loss survivable: it pulls authoritative state from Stripe
+	// and converges the local projection through the SAME ApplySubscription
+	// path the webhook uses, so there is no second write path to keep in sync.
+	// It never writes to Stripe — a reconciler that pushes to Stripe is a
+	// reconciler that can double-charge.
+	if cfg.Stripe.SecretKey != "" {
+		stripeClient, err := billing.NewClient(cfg.Stripe.SecretKey)
+		if err != nil {
+			return err
+		}
+		prices, err := billing.NewPriceMap(map[plan.Code]string{
+			plan.CodeStarter: cfg.Stripe.PriceStarter,
+			plan.CodePro:     cfg.Stripe.PricePro,
+		})
+		if err != nil {
+			return err
+		}
+		billing.RegisterTasks(mux, billing.Deps{
+			Store:  billing.NewStore(pool, prices, cfg.PastDueGrace),
+			Client: stripeClient,
+		})
 	}
 
 	scheduler := asynq.NewScheduler(asynqRedis, nil)
@@ -91,6 +144,19 @@ func run() error {
 		// The sweeper is the backstop that makes the media delete path lossless.
 		if _, err := scheduler.Register("*/5 * * * *",
 			asynq.NewTask(media.TaskTypeSweep, nil, asynq.Queue("low"))); err != nil {
+			return err
+		}
+		// csv:reap is the backstop that guarantees an import or export job always
+		// reaches a terminal state, whether the worker died or the enqueue was
+		// lost while Redis was down.
+		if _, err := scheduler.Register("*/2 * * * *",
+			asynq.NewTask(importer.TaskTypeReap, nil, asynq.Queue("low"))); err != nil {
+			return err
+		}
+	}
+	if cfg.Stripe.SecretKey != "" {
+		if _, err := scheduler.Register("0 * * * *",
+			asynq.NewTask(billing.TaskTypeReconcile, nil, asynq.Queue("low"))); err != nil {
 			return err
 		}
 	}

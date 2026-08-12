@@ -42,6 +42,26 @@ type Config struct {
 	SMTPAddr string
 
 	Storage StorageConfig
+	Stripe  StripeConfig
+}
+
+// StripeConfig configures the billing feature. An empty SecretKey disables
+// billing: the routes are not mounted and the API still boots, exactly as an
+// empty S3 bucket disables media. That keeps local development and every
+// non-billing test suite free of a Stripe dependency.
+//
+// When SecretKey IS set, the rest is validated at startup and the process
+// refuses to boot if a price id is missing. A missing price id discovered at 2am
+// during a checkout is a worse failure than a failed deploy.
+type StripeConfig struct {
+	SecretKey string
+	// WebhookSecrets is a comma-separated list so rotating the endpoint secret
+	// is a deploy, not an outage: during the overlap both values verify.
+	WebhookSecrets []string
+	PriceStarter   string
+	PricePro       string
+	// OrgRateLimit is the per-organization ceiling on Stripe session creation.
+	OrgRateLimit int
 }
 
 // StorageConfig configures object storage for the media feature. An empty
@@ -105,6 +125,14 @@ func Load() (Config, error) {
 			SSE:        envSet("S3_SSE", "AES256"),
 			PresignTTL: time.Duration(envInt("S3_PRESIGN_TTL_SECONDS", 300)) * time.Second,
 		},
+
+		Stripe: StripeConfig{
+			SecretKey:      os.Getenv("STRIPE_SECRET_KEY"),
+			WebhookSecrets: splitList(os.Getenv("STRIPE_WEBHOOK_SECRET")),
+			PriceStarter:   os.Getenv("STRIPE_PRICE_STARTER"),
+			PricePro:       os.Getenv("STRIPE_PRICE_PRO"),
+			OrgRateLimit:   envInt("RATE_LIMIT_BILLING_PER_ORG_MIN", 10),
+		},
 	}
 
 	cfg.JWTSecret = []byte(os.Getenv("JWT_SECRET"))
@@ -122,6 +150,22 @@ func Load() (Config, error) {
 	}
 	if cfg.Env == "production" && cfg.InsecureCookies {
 		problems = append(problems, "INSECURE_COOKIES must be false in production")
+	}
+	if cfg.Stripe.SecretKey != "" {
+		// Billing is on. Everything it needs must be present now, not at the
+		// first checkout.
+		if len(cfg.Stripe.WebhookSecrets) == 0 {
+			problems = append(problems, "STRIPE_WEBHOOK_SECRET is required when STRIPE_SECRET_KEY is set")
+		}
+		if cfg.Stripe.PriceStarter == "" {
+			problems = append(problems, "STRIPE_PRICE_STARTER is required when STRIPE_SECRET_KEY is set")
+		}
+		if cfg.Stripe.PricePro == "" {
+			problems = append(problems, "STRIPE_PRICE_PRO is required when STRIPE_SECRET_KEY is set")
+		}
+		if cfg.Env != "production" && !strings.HasPrefix(cfg.Stripe.SecretKey, "sk_test_") {
+			problems = append(problems, "STRIPE_SECRET_KEY must be a test-mode key (sk_test_...) outside production")
+		}
 	}
 	if len(problems) > 0 {
 		return cfg, fmt.Errorf("config: %s", strings.Join(problems, "; "))
