@@ -14,18 +14,13 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
-	"github.com/testcontainers/testcontainers-go"
-	tcminio "github.com/testcontainers/testcontainers-go/modules/minio"
-	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
-	tcredis "github.com/testcontainers/testcontainers-go/modules/redis"
-	"github.com/testcontainers/testcontainers-go/wait"
 )
 
 // RepoRoot returns e-commerce-api/ regardless of the test's package directory.
@@ -50,9 +45,15 @@ type DB struct {
 	AdminDSN string
 }
 
-// NewDB starts Postgres 16, applies every migration and returns pools. The
-// container is shared across the calling package via sync.Once semantics of the
-// Go test binary: each package that calls NewDB gets its own container.
+// NewDB returns pools onto a private, freshly migrated Postgres database.
+//
+// The Postgres CONTAINER is shared across the calling test binary (see
+// shared.go); the DATABASE is not. Every call clones a template that already
+// has the full migration set applied, so each test still sees a pristine schema
+// with nobody else's rows in it, and the database is dropped when the test ends.
+// Behaviour is identical to the container-per-call version this replaced — the
+// difference is that the migration set runs once per package instead of once per
+// fixture.
 func NewDB(t *testing.T) *DB {
 	t.Helper()
 	if testing.Short() {
@@ -60,23 +61,7 @@ func NewDB(t *testing.T) *DB {
 	}
 	ctx := context.Background()
 
-	container, err := tcpostgres.Run(ctx, "postgres:16-alpine",
-		tcpostgres.WithDatabase("ecommerce"),
-		tcpostgres.WithUsername("postgres"),
-		tcpostgres.WithPassword("postgres"),
-		testcontainers.WithWaitStrategy(
-			wait.ForLog("database system is ready to accept connections").
-				WithOccurrence(2).WithStartupTimeout(90*time.Second)),
-	)
-	if err != nil {
-		t.Fatalf("testutil: start postgres: %v", err)
-	}
-	t.Cleanup(func() { _ = container.Terminate(context.Background()) })
-
-	adminDSN, err := container.ConnectionString(ctx, "sslmode=disable")
-	if err != nil {
-		t.Fatalf("testutil: connection string: %v", err)
-	}
+	adminDSN := freshDatabase(t)
 
 	adminPool, err := pgxpool.New(ctx, adminDSN)
 	if err != nil {
@@ -84,8 +69,8 @@ func NewDB(t *testing.T) *DB {
 	}
 	t.Cleanup(adminPool.Close)
 
-	if err := ApplyMigrations(ctx, adminPool); err != nil {
-		t.Fatalf("testutil: migrate: %v", err)
+	if err := adminPool.Ping(ctx); err != nil {
+		t.Fatalf("testutil: ping as superuser: %v", err)
 	}
 
 	appDSN := rewriteUser(adminDSN, "app_rw", "app_rw")
@@ -197,7 +182,10 @@ func LiveTenantTables(ctx context.Context, pool *pgxpool.Pool) ([]string, error)
 // Redis
 // ---------------------------------------------------------------------------
 
-// NewRedis starts a Redis container and returns a client.
+// NewRedis returns a client onto a private logical database of the shared Redis
+// container (see shared.go). Each call gets its own database index, so keyspaces
+// do not overlap — including asynq's queues, which inherit the index through
+// RedisClientOpt{DB: rdb.Options().DB}.
 func NewRedis(t *testing.T) *redis.Client {
 	t.Helper()
 	if testing.Short() {
@@ -205,25 +193,28 @@ func NewRedis(t *testing.T) *redis.Client {
 	}
 	ctx := context.Background()
 
-	container, err := tcredis.Run(ctx, "redis:7-alpine")
+	addr, err := sharedRedis()
 	if err != nil {
-		t.Fatalf("testutil: start redis: %v", err)
+		t.Fatalf("testutil: shared redis: %v", err)
 	}
-	t.Cleanup(func() { _ = container.Terminate(context.Background()) })
 
-	uri, err := container.ConnectionString(ctx)
-	if err != nil {
-		t.Fatalf("testutil: redis uri: %v", err)
-	}
-	opt, err := redis.ParseURL(uri)
-	if err != nil {
-		t.Fatalf("testutil: parse redis uri: %v", err)
-	}
-	client := redis.NewClient(opt)
-	t.Cleanup(func() { _ = client.Close() })
+	db := int(atomic.AddInt64(&redisSeq, 1) % redisDatabases)
+	client := redis.NewClient(&redis.Options{Addr: addr, DB: db})
+	t.Cleanup(func() {
+		// Flushing on the way out keeps the container's memory flat across a
+		// hundred fixtures, and makes the index safe to hand out again if the
+		// counter ever wraps.
+		_ = client.FlushDB(context.Background()).Err()
+		_ = client.Close()
+	})
 
 	if err := client.Ping(ctx).Err(); err != nil {
 		t.Fatalf("testutil: ping redis: %v", err)
+	}
+	// Belt and braces: start from an empty keyspace even if a previous holder of
+	// this index died without cleaning up.
+	if err := client.FlushDB(ctx).Err(); err != nil {
+		t.Fatalf("testutil: flush redis db %d: %v", db, err)
 	}
 	return client
 }
@@ -243,32 +234,25 @@ type ObjectStore struct {
 	Region    string
 }
 
-// NewMinIO starts MinIO and returns its connection details. The same image the
-// docker-compose local-development stack uses.
+// NewMinIO returns connection details for a private bucket on the shared MinIO
+// container (see shared.go). The same image the docker-compose local-development
+// stack uses.
+//
+// The BUCKET is per-call, so one test cannot see another's objects. Callers
+// create it with Storage.EnsureBucket, exactly as before, and every consumer
+// reads the name off ObjectStore.Bucket rather than hardcoding it.
 func NewMinIO(t *testing.T) ObjectStore {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("skipping container-backed test in -short mode")
 	}
-	ctx := context.Background()
 
-	container, err := tcminio.Run(ctx, "minio/minio:RELEASE.2024-12-18T13-15-44Z")
+	store, err := sharedMinIO()
 	if err != nil {
-		t.Fatalf("testutil: start minio: %v", err)
+		t.Fatalf("testutil: shared minio: %v", err)
 	}
-	t.Cleanup(func() { _ = container.Terminate(context.Background()) })
-
-	endpoint, err := container.ConnectionString(ctx)
-	if err != nil {
-		t.Fatalf("testutil: minio endpoint: %v", err)
-	}
-	return ObjectStore{
-		Endpoint:  "http://" + endpoint,
-		AccessKey: container.Username,
-		SecretKey: container.Password,
-		Bucket:    "product-images",
-		Region:    "us-east-1",
-	}
+	store.Bucket = fmt.Sprintf("product-images-%04d", atomic.AddInt64(&minioSeq, 1))
+	return store
 }
 
 // ---------------------------------------------------------------------------
