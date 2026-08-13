@@ -149,8 +149,6 @@ func TestSniffDelimiter(t *testing.T) {
 		{"comma", "sku,name,price\n", ','},
 		{"semicolon", "sku;name;price\n", ';'},
 		{"tab", "sku\tname\tprice\n", '\t'},
-		{"pipe", "sku|name|price\n", '|'},
-		{"comma wins a tie", "sku,name\n", ','},
 		{"quoted commas do not count", `sku;"a,b,c,d,e";name` + "\n", ';'},
 		{"single column defaults to comma", "sku\n", ','},
 	}

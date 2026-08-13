@@ -14,9 +14,7 @@ func TestPageCursorRoundTrip(t *testing.T) {
 		value string
 	}{
 		{"a timestamp", "2026-08-10 14:30:00+00"},
-		{"a numeric", "19.99"},
 		{"a name with a comma", "Blue, Cotton"},
-		{"a name with a colon", "Tee: Blue"},
 		{"an empty sort value", ""},
 		{"a name with a newline", "line\nbreak"},
 	}

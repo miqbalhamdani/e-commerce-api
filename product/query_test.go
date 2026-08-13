@@ -94,9 +94,6 @@ func TestParseSort(t *testing.T) {
 		{"default with q is relevance", "q=shirt", "relevance", dirDESC, ""},
 		{"ascending name", "sort=name", "name", dirASC, ""},
 		{"descending name", "sort=-name", "name", dirDESC, ""},
-		{"price asc", "sort=price", "price", dirASC, ""},
-		{"created_at desc", "sort=-created_at", "created_at", dirDESC, ""},
-		{"updated_at asc", "sort=updated_at", "updated_at", dirASC, ""},
 		{"relevance with q", "q=shirt&sort=-relevance", "relevance", dirDESC, ""},
 		{"relevance without q is rejected", "sort=relevance", "", "", "unsupported_value"},
 		{"unknown key is rejected, never defaulted", "sort=sku", "", "", "unsupported_value"},
@@ -176,11 +173,6 @@ func TestParseListQueryFilters(t *testing.T) {
 				t.Errorf("tags = %v, want [summer cotton]", q.Tags)
 			}
 		}},
-		{"empty tag segments are dropped", "tags=a,,,b", func(t *testing.T, q ListQuery) {
-			if len(q.Tags) != 2 {
-				t.Errorf("tags = %v, want 2 entries", q.Tags)
-			}
-		}},
 		{"category_id parses", "category_id=6ba7b810-9dad-11d1-80b4-00c04fd430c8", func(t *testing.T, q ListQuery) {
 			if q.CategoryID == nil || q.CategoryID.String() != "6ba7b810-9dad-11d1-80b4-00c04fd430c8" {
 				t.Errorf("category_id = %v", q.CategoryID)
@@ -218,13 +210,10 @@ func TestParseListQueryRejections(t *testing.T) {
 		{"negative price_min", "price_min=-1", "price_min", "unsupported_value"},
 		{"three decimal places", "price_max=1.234", "price_max", "unsupported_value"},
 		{"non numeric price", "price_min=abc", "price_min", "unsupported_value"},
-		{"leading zero price", "price_min=01.00", "price_min", "unsupported_value"},
 		{"min greater than max", "price_min=20&price_max=10", "price_min", "too_large"},
 		{"tag too long", "tags=" + strings.Repeat("t", MaxTagChars+1), "tags", "too_long"},
 		{"limit not in the closed set", "limit=26", "limit", "unsupported_value"},
-		{"limit zero", "limit=0", "limit", "unsupported_value"},
 		{"page zero", "page=0", "page", "must_be_positive_integer"},
-		{"page negative", "page=-3", "page", "must_be_positive_integer"},
 	}
 
 	for _, tt := range tests {

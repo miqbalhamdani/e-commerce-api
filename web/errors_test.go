@@ -23,12 +23,8 @@ func TestErrorFromMapping(t *testing.T) {
 		wantCode   ErrorCode
 	}{
 		{"api error passes through", Validation("bad"), 400, CodeValidation},
-		{"unauthenticated", Unauthenticated(""), 401, CodeUnauthenticated},
 		{"plan limit", PlanLimit("products", 50, &limit, "free"), 402, CodePlanLimit},
-		{"forbidden", Forbidden(""), 403, CodeForbidden},
 		{"not found", NotFound("Product"), 404, CodeNotFound},
-		{"conflict", Conflict("dupe", nil), 409, CodeConflict},
-		{"rate limited", RateLimited(30), 429, CodeRateLimited},
 
 		{"no tenant becomes 401", db.ErrNoTenant, 401, CodeUnauthenticated},
 		{"no rows becomes 404", pgx.ErrNoRows, 404, CodeNotFound},

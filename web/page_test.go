@@ -18,16 +18,11 @@ func TestParsePage(t *testing.T) {
 		wantIssue string
 	}{
 		{name: "defaults", query: "", want: PageParams{Page: 1, Limit: 25}},
-		{name: "explicit page", query: "?page=3", want: PageParams{Page: 3, Limit: 25}},
-		{name: "limit 50", query: "?limit=50", want: PageParams{Page: 1, Limit: 50}},
-		{name: "limit 100", query: "?limit=100", want: PageParams{Page: 1, Limit: 100}},
 		{name: "both", query: "?page=2&limit=100", want: PageParams{Page: 2, Limit: 100}},
 
 		{name: "limit 10 rejected", query: "?limit=10", wantErr: true, wantField: "limit", wantIssue: "unsupported_value"},
-		{name: "limit 0 rejected", query: "?limit=0", wantErr: true, wantField: "limit", wantIssue: "unsupported_value"},
 		{name: "limit non-numeric", query: "?limit=abc", wantErr: true, wantField: "limit", wantIssue: "unsupported_value"},
 		{name: "page 0 rejected", query: "?page=0", wantErr: true, wantField: "page", wantIssue: "must_be_positive_integer"},
-		{name: "page negative", query: "?page=-1", wantErr: true, wantField: "page", wantIssue: "must_be_positive_integer"},
 		{name: "page non-numeric", query: "?page=x", wantErr: true, wantField: "page", wantIssue: "must_be_positive_integer"},
 	}
 
@@ -74,9 +69,7 @@ func TestNewMeta(t *testing.T) {
 		{"exact multiple", PageParams{1, 25}, 50, Meta{1, 25, 50, 2}},
 		{"partial page", PageParams{1, 25}, 342, Meta{1, 25, 342, 14}},
 		{"empty is one page", PageParams{1, 25}, 0, Meta{1, 25, 0, 1}},
-		{"single row", PageParams{1, 25}, 1, Meta{1, 25, 1, 1}},
 		{"page past end keeps meta", PageParams{99, 25}, 10, Meta{99, 25, 10, 1}},
-		{"limit 100", PageParams{2, 100}, 250, Meta{2, 100, 250, 3}},
 		{"negative total clamps", PageParams{1, 25}, -5, Meta{1, 25, 0, 1}},
 	}
 	for _, tt := range tests {

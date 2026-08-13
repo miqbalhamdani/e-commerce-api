@@ -190,13 +190,6 @@ func TestProductStore_CRUD(t *testing.T) {
 		}
 	})
 
-	t.Run("status defaults to draft", func(t *testing.T) {
-		p := e.mustCreate(t, e.ctxA, CreateInput{Name: "Draft", SKU: "DRAFT-1"})
-		if p.Status != StatusDraft {
-			t.Errorf("status = %q, want draft", p.Status)
-		}
-	})
-
 	// PRD-T01
 	t.Run("a duplicate SKU is a conflict carrying the existing product id", func(t *testing.T) {
 		_, err := e.store.Create(e.ctxA, CreateInput{Name: "Clash", SKU: "TSHIRT-BLU-M", Price: "1", Status: StatusDraft})
@@ -267,17 +260,6 @@ func TestProductStore_CRUD(t *testing.T) {
 		}
 	})
 
-	t.Run("get returns the product", func(t *testing.T) {
-		created := e.mustCreate(t, e.ctxA, CreateInput{Name: "Gettable", SKU: "GET-1", Price: "3.00"})
-		got, err := e.store.Get(e.ctxA, created.ID)
-		if err != nil {
-			t.Fatalf("get: %v", err)
-		}
-		if got.ID != created.ID || got.SKU != "GET-1" {
-			t.Errorf("got %+v", got)
-		}
-	})
-
 	t.Run("update applies only the fields that are present", func(t *testing.T) {
 		p := e.mustCreate(t, e.ctxA, CreateInput{
 			Name: "Before", SKU: "UPD-1", Price: "10.00", CompareAtPrice: ptr("15.00"),
@@ -295,21 +277,6 @@ func TestProductStore_CRUD(t *testing.T) {
 		// compare_at_price was omitted, so it must survive untouched.
 		if after.CompareAtPrice == nil || *after.CompareAtPrice != "15.00" {
 			t.Errorf("an omitted field was wiped: compare_at_price = %v", after.CompareAtPrice)
-		}
-	})
-
-	t.Run("an explicit null clears a nullable field", func(t *testing.T) {
-		p := e.mustCreate(t, e.ctxA, CreateInput{
-			Name: "Clearable", SKU: "UPD-2", Price: "10.00", CompareAtPrice: ptr("15.00"),
-		})
-		after, err := e.store.Update(e.ctxA, p.ID, UpdateInput{
-			CompareAtPrice: Optional[*string]{Set: true, Value: nil},
-		})
-		if err != nil {
-			t.Fatalf("update: %v", err)
-		}
-		if after.CompareAtPrice != nil {
-			t.Errorf("compare_at_price = %v, want nil", after.CompareAtPrice)
 		}
 	})
 

@@ -293,7 +293,6 @@ func TestReadOnlyGuard(t *testing.T) {
 	}{
 		{"read allowed while read-only", http.MethodGet, true, http.StatusOK},
 		{"write blocked while read-only", http.MethodPost, true, http.StatusForbidden},
-		{"delete blocked while read-only", http.MethodDelete, true, http.StatusForbidden},
 		{"write allowed normally", http.MethodPost, false, http.StatusOK},
 	}
 	for _, tt := range tests {

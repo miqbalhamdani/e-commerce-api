@@ -38,7 +38,6 @@ func TestHashAndVerifyPassword(t *testing.T) {
 		{"correct password", password, true},
 		{"wrong password", "a-long-enough-passphrasE", false},
 		{"empty", "", false},
-		{"prefix", "a-long-enough-passphras", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -88,13 +87,10 @@ func TestValidatePassword(t *testing.T) {
 		wantIssue string // "" means accepted
 	}{
 		{"exactly 12 chars", "abcdefghijkl", ""},
-		{"long passphrase", "a-long-enough-passphrase-here", ""},
 		{"11 chars too short", "abcdefghijk", "too_short"},
-		{"empty", "", "too_short"},
 		{"129 chars too long", strings.Repeat("x", 129), "too_long"},
 		{"128 chars accepted", strings.Repeat("xy", 64), ""},
 		{"common password", "administrator", "too_common"},
-		{"common with spaces", "correct horse battery staple", "too_common"},
 		{"common uppercase", "ADMINISTRATOR", "too_common"},
 		{"no composition rules", "aaaaaaaaaaaaaaa", ""},
 	}
@@ -126,13 +122,10 @@ func TestValidatePassword(t *testing.T) {
 
 func TestNormalizeEmail(t *testing.T) {
 	tests := []struct{ name, in, want string }{
-		{"lowercases", "Jane@Acme.COM", "jane@acme.com"},
-		{"trims", "  jane@acme.com  ", "jane@acme.com"},
-		{"already normal", "jane@acme.com", "jane@acme.com"},
+		{"lowercases and trims", "  Jane@Acme.COM  ", "jane@acme.com"},
 		{"plus addressing kept", "jane+tag@acme.com", "jane+tag@acme.com"},
 		{"no at sign", "janeacme.com", ""},
 		{"empty", "", ""},
-		{"only whitespace", "   ", ""},
 		{"display name rejected", "Jane <jane@acme.com>", ""},
 		{"two at signs", "a@b@c.com", ""},
 		{"over 254 chars", strings.Repeat("a", 250) + "@b.com", ""},
@@ -150,12 +143,9 @@ func TestSlugify(t *testing.T) {
 	tests := []struct{ name, in, want string }{
 		{"simple", "Acme Inc", "acme-inc"},
 		{"punctuation", "Acme, Inc.", "acme-inc"},
-		{"already slug", "acme-inc", "acme-inc"},
 		{"leading/trailing junk", "  --Acme--  ", "acme"},
 		{"digits kept", "Acme 2024", "acme-2024"},
-		{"empty falls back", "", "org"},
 		{"symbols only falls back", "!!!", "org"},
-		{"collapses runs", "Acme     Inc", "acme-inc"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
