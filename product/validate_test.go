@@ -219,6 +219,7 @@ func TestOptionalDistinguishesOmittedFromNull(t *testing.T) {
 
 func TestNormalizeUpdate(t *testing.T) {
 	set := func(v string) Optional[string] { return Optional[string]{Set: true, Value: v} }
+	brandID := uuid.New()
 
 	tests := []struct {
 		name string
@@ -233,6 +234,18 @@ func TestNormalizeUpdate(t *testing.T) {
 		{
 			name: "only the present fields are validated",
 			in:   UpdateInput{Name: set("New name")},
+		},
+		{
+			// REGRESSION. `brand_id` alone was not counted towards `any`, so
+			// assigning a brand — the one field the product form sends when the
+			// brand is all that changed — came back 400 {body, required} and the
+			// save silently did nothing. Found by docs/05 §6 scenario 10.
+			name: "a body naming only brand_id is a legitimate patch",
+			in:   UpdateInput{BrandID: Optional[*uuid.UUID]{Set: true, Value: &brandID}},
+		},
+		{
+			name: "clearing the brand with an explicit null is a legitimate patch",
+			in:   UpdateInput{BrandID: Optional[*uuid.UUID]{Set: true, Value: nil}},
 		},
 		{
 			name: "a present but invalid sku is rejected",

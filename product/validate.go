@@ -150,6 +150,17 @@ func normalizeUpdate(in *UpdateInput) error {
 		}
 	}
 
+	// A body naming ONLY brand_id is a legitimate PATCH — assigning or clearing a
+	// product's brand is one field and nothing else, which is exactly what the
+	// product form sends when the brand is the only thing the user changed
+	// (`buildPatch` diffs field by field). Omitting this made every
+	// brand-only save a 400 {body, required}, including the inline-create path
+	// docs/04 §5.2 specifies. `null` clears and must count too, so the test is
+	// `.Set`, never `.Value != nil`.
+	if in.BrandID.Set {
+		any = true
+	}
+
 	// A body naming ONLY marketplace_links is a legitimate PATCH, so it counts
 	// towards `any`. The links themselves are validated after the field issues —
 	// see checkMarketplaceLinks.

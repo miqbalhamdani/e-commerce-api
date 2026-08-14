@@ -8,7 +8,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/escape/e-commerce-api/curation"
 	"github.com/escape/e-commerce-api/db"
+	"github.com/escape/e-commerce-api/feature"
 	"github.com/escape/e-commerce-api/web"
 )
 
@@ -59,8 +61,9 @@ func (h *Handler) Stats(w http.ResponseWriter, r *http.Request) {
 	counts, hit := h.cache.get(ctx, ident.OrgID)
 
 	type result struct {
-		counts Counts
-		feed   []ActivityItem
+		counts   Counts
+		feed     []ActivityItem
+		featured *[]curation.StripItem
 	}
 	out, err := db.WithTenantTx(ctx, h.pool, func(tx pgx.Tx) (result, error) {
 		res := result{counts: counts}
@@ -76,6 +79,22 @@ func (h *Handler) Stats(w http.ResponseWriter, r *http.Request) {
 			return result{}, err
 		}
 		res.feed = feed
+
+		// DASH-02, featured-curation-contract.md §8. Read in-transaction and
+		// deliberately UNCACHED, for the same reason the feed is: a manager
+		// reorders the list, comes back to the dashboard, and a 60-second-stale
+		// strip shows the old order — the worst possible way to be wrong. The
+		// counts cache is Counts-shaped and its schema version is untouched.
+		//
+		// 8 is the DASH-02 constant and lives here, at the call site, not in
+		// `curation`.
+		if ident.Features.Enabled(feature.Featured) {
+			strip, err := curation.Strip(ctx, tx, 8)
+			if err != nil {
+				return result{}, err
+			}
+			res.featured = &strip
+		}
 		return res, nil
 	})
 	if err != nil {
@@ -99,5 +118,6 @@ func (h *Handler) Stats(w http.ResponseWriter, r *http.Request) {
 			Archived: out.counts.ByStatus["archived"],
 		},
 		RecentActivity: out.feed,
+		Featured:       out.featured,
 	})
 }

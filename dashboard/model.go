@@ -15,7 +15,11 @@
 // This feature owns no table and adds no migration.
 package dashboard
 
-import "github.com/google/uuid"
+import (
+	"github.com/google/uuid"
+
+	"github.com/escape/e-commerce-api/curation"
+)
 
 // Totals is the catalog measure: every row, archived included.
 //
@@ -69,8 +73,21 @@ type ActivityItem struct {
 
 // StatsResponse is the 200 body of GET /dashboard/stats. There is no meta: the
 // feed is a fixed 20 and the endpoint takes no parameters.
+//
+// Featured is DASH-02 (featured-curation-contract.md §8). It is a POINTER to a
+// slice, not a slice, because the key has three states and `omitempty` can only
+// express two: absent when the module is off, `[]` when it is on and nothing is
+// curated, and the ordered strip otherwise. `omitempty` on a bare slice would
+// collapse the first two, and without it a disabled module would emit `null` and
+// advertise itself. `curation.Strip` already returns a non-nil empty slice, so
+// the only thing to get right is here.
+//
+// This is the one place `dashboard` names another feature's type, and the
+// direction still holds: `curation` does not import `dashboard`, and the strip is
+// read through the seam `curation` exports for exactly this purpose.
 type StatsResponse struct {
-	Totals           Totals          `json:"totals"`
-	ProductsByStatus StatusBreakdown `json:"products_by_status"`
-	RecentActivity   []ActivityItem  `json:"recent_activity"`
+	Totals           Totals                `json:"totals"`
+	ProductsByStatus StatusBreakdown       `json:"products_by_status"`
+	RecentActivity   []ActivityItem        `json:"recent_activity"`
+	Featured         *[]curation.StripItem `json:"featured,omitempty"`
 }
