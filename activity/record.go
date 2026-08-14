@@ -59,22 +59,38 @@ type Entry struct {
 }
 
 const insertSQL = `
-insert into activity_logs (organization_id, user_id, entity_type, entity_id, action, diff)
-values (app_current_org(), $1, $2, $3, $4, $5)`
+insert into activity_logs (organization_id, user_id, entity_type, entity_id, action, diff,
+                           impersonated_by_admin_id, impersonated_by_email)
+values (app_current_org(), $1, $2, $3, $4, $5, $6, $7)`
+
+// actor resolves who the row is attributed to. Attribution is read from the
+// CONTEXT, not from an argument and not from a request field, so there is no
+// public API by which a caller can suppress it (docs/05 §7).
+//
+// During impersonation user_id is NULL — the column is already nullable — so an
+// impersonated write can never be mis-attributed to a tenant user, and the
+// tenant's own activity log says exactly who acted inside their account.
+func actor(ctx context.Context) (userArg, adminArg, emailArg any) {
+	if imp, ok := db.ImpersonationFrom(ctx); ok {
+		return nil, imp.AdminID, imp.Email
+	}
+	if userID, ok := db.UserFrom(ctx); ok {
+		userArg = userID
+	}
+	return userArg, nil, nil
+}
 
 // Record inserts one activity_logs row inside the caller's transaction.
 // organization_id comes from the RLS session variable; user_id from the
 // context (nil for system actions). Pass a nil diff for created/deleted.
 func Record(ctx context.Context, tx pgx.Tx, entityType EntityType, entityID uuid.UUID, action Action, diff Diff) error {
-	var userArg any
-	if userID, ok := db.UserFrom(ctx); ok {
-		userArg = userID
-	}
+	userArg, adminArg, emailArg := actor(ctx)
 	var diffArg any
 	if len(diff) > 0 {
 		diffArg = diff
 	}
-	if _, err := tx.Exec(ctx, insertSQL, userArg, string(entityType), entityID, string(action), diffArg); err != nil {
+	if _, err := tx.Exec(ctx, insertSQL, userArg, string(entityType), entityID, string(action), diffArg,
+		adminArg, emailArg); err != nil {
 		return fmt.Errorf("activity: record %s %s: %w", entityType, action, err)
 	}
 	return nil
@@ -86,10 +102,7 @@ func RecordBatch(ctx context.Context, tx pgx.Tx, entries []Entry) error {
 	if len(entries) == 0 {
 		return nil
 	}
-	var userArg any
-	if userID, ok := db.UserFrom(ctx); ok {
-		userArg = userID
-	}
+	userArg, adminArg, emailArg := actor(ctx)
 
 	rows := make([][]any, 0, len(entries))
 	for _, e := range entries {
@@ -97,7 +110,8 @@ func RecordBatch(ctx context.Context, tx pgx.Tx, entries []Entry) error {
 		if len(e.Diff) > 0 {
 			diffArg = e.Diff
 		}
-		rows = append(rows, []any{userArg, string(e.EntityType), e.EntityID, string(e.Action), diffArg})
+		rows = append(rows, []any{userArg, string(e.EntityType), e.EntityID, string(e.Action), diffArg,
+			adminArg, emailArg})
 	}
 
 	batch := &pgx.Batch{}

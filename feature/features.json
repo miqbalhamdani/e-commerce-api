@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "features": [
+    { "key": "brands",            "default": true  },
+    { "key": "variants",          "default": false },
+    { "key": "featured",          "default": true  },
+    { "key": "marketplace_links", "default": true  }
+  ]
+}

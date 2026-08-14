@@ -20,8 +20,8 @@ import (
 	"github.com/escape/e-commerce-api/billing"
 	"github.com/escape/e-commerce-api/exporter"
 	"github.com/escape/e-commerce-api/importer"
+	"github.com/escape/e-commerce-api/internal/blob"
 	"github.com/escape/e-commerce-api/internal/config"
-	"github.com/escape/e-commerce-api/internal/objstore"
 	"github.com/escape/e-commerce-api/internal/server"
 	"github.com/escape/e-commerce-api/internal/testutil"
 	"github.com/escape/e-commerce-api/media"
@@ -52,14 +52,14 @@ type harness struct {
 
 	// Media, populated only when harnessOpts.withMedia is set.
 	minio       testutil.ObjectStore
-	storage     *media.Storage
+	storage     blob.Store
 	mediaStore  *media.Store
 	mediaWorker *media.Worker
 	asynq       *asynq.Client
 	inspector   *asynq.Inspector
 
 	// CSV import/export, populated only when harnessOpts.withCSV is set.
-	objects      *objstore.Store
+	objects      blob.Store
 	importStore  *importer.Store
 	importWorker *importer.Worker
 	exportStore  *exporter.Store
@@ -74,6 +74,9 @@ type harness struct {
 	billingStore  *billing.Store
 	billingWorker *billing.Worker
 	billingSecret string
+	// billingProvider is the constructed adapter. Tests that need to call the
+	// port directly (SetPlan, Cancel, the conformance suite) use it.
+	billingProvider billing.Provider
 	// billingNow is the store's clock. Advancing it is how BIL-T04 crosses a
 	// seven-day grace window without sleeping for a week.
 	billingNow *fakeClock
@@ -109,6 +112,10 @@ type harnessOpts struct {
 	// withBilling mounts the billing routes and the public Stripe webhook,
 	// backed by the stub Stripe client. No object storage is needed.
 	withBilling bool
+	// billingProvider is BILLING_PROVIDER. Empty means "stripe", so every test
+	// written before the port existed keeps exercising the Stripe adapter
+	// unchanged — that is BILL-T09's "dormant, not deleted" assertion.
+	billingProvider string
 }
 
 func newHarness(t *testing.T, opts ...harnessOpts) *harness {
@@ -128,6 +135,10 @@ func newHarness(t *testing.T, opts ...harnessOpts) *harness {
 		o.withMedia = opts[0].withMedia
 		o.withCSV = opts[0].withCSV
 		o.withBilling = opts[0].withBilling
+		o.billingProvider = opts[0].billingProvider
+	}
+	if o.billingProvider == "" {
+		o.billingProvider = billing.ProviderStripe
 	}
 
 	d := testutil.NewDB(t)
@@ -171,9 +182,11 @@ func newHarness(t *testing.T, opts ...harnessOpts) *harness {
 	if o.withMedia || o.withCSV {
 		h.minio = testutil.NewMinIO(t)
 
-		// MinIO offers no SSE-S3 out of the box, so the presign policy pins
-		// everything except encryption here. Production keeps AES256.
-		storage, err := media.NewStorage(media.StorageConfig{
+		// ONE store for media, imports and exports — the whole point of the
+		// blob port. MinIO offers no SSE-S3 out of the box, so the presign
+		// policy pins everything except encryption here; production keeps
+		// AES256, and OpenValidated is what refuses a driver that cannot.
+		storage, err := blob.OpenValidated(blob.Config{
 			Bucket: h.minio.Bucket, Region: h.minio.Region,
 			Endpoint: h.minio.Endpoint, PathStyle: true,
 			AccessKey: h.minio.AccessKey, SecretKey: h.minio.SecretKey,
@@ -182,7 +195,7 @@ func newHarness(t *testing.T, opts ...harnessOpts) *harness {
 			PresignTTL: 5 * time.Minute,
 		})
 		if err != nil {
-			t.Fatalf("media storage: %v", err)
+			t.Fatalf("blob store: %v", err)
 		}
 		if err := storage.EnsureBucket(context.Background()); err != nil {
 			t.Fatalf("create bucket: %v", err)
@@ -209,18 +222,9 @@ func newHarness(t *testing.T, opts ...harnessOpts) *harness {
 	}
 
 	if o.withCSV {
-		// CSV gets its own object-storage client, not media's: six of media's
-		// seven presign policy knobs differ and its pending/->promote step does
-		// not apply. Only the generic S3 mechanics are shared.
-		objects, err := objstore.New(objstore.Config{
-			Bucket: h.minio.Bucket, Region: h.minio.Region,
-			Endpoint: h.minio.Endpoint, PathStyle: true,
-			AccessKey: h.minio.AccessKey, SecretKey: h.minio.SecretKey,
-			SSE: "", // MinIO ships without SSE-S3; production pins AES256.
-		})
-		if err != nil {
-			t.Fatalf("objstore: %v", err)
-		}
+		// The same store media uses. CSV keeps its own key derivation, size cap
+		// and TTL — those are the caller's policy — but there is one client.
+		objects := h.storage
 		h.objects = objects
 		h.slots = importer.NewSlots(rdb)
 		h.importStore = importer.NewStore(d.Pool)
@@ -246,12 +250,19 @@ func newHarness(t *testing.T, opts ...harnessOpts) *harness {
 	}
 
 	if o.withBilling {
-		prices, err := billing.NewPriceMap(map[plan.Code]string{
-			plan.CodeStarter: testPriceStarter,
-			plan.CodePro:     testPricePro,
-		})
-		if err != nil {
-			t.Fatalf("billing price map: %v", err)
+		// Under `manual` the price map is EMPTY and no Stripe client is built —
+		// the exact shape cmd/api takes on a free deployment. NewPriceMap fails
+		// closed by design, so calling it there would make a free boot refuse.
+		prices := billing.EmptyPriceMap()
+		if o.billingProvider == billing.ProviderStripe {
+			m, err := billing.NewPriceMap(map[plan.Code]string{
+				plan.CodeStarter: testPriceStarter,
+				plan.CodePro:     testPricePro,
+			})
+			if err != nil {
+				t.Fatalf("billing price map: %v", err)
+			}
+			prices = m
 		}
 		h.stripe = billing.NewStubClient()
 		h.billingSecret = testWebhookSecret
@@ -264,7 +275,24 @@ func newHarness(t *testing.T, opts ...harnessOpts) *harness {
 		h.billingWorker = billing.RegisterTasks(asynq.NewServeMux(), billing.Deps{
 			Store: h.billingStore, Client: h.stripe,
 		})
-		deps.Billing = billing.NewHandler(h.billingStore, h.stripe, prices, billing.Config{
+		// The Stripe client is passed only on the stripe branch, so the manual
+		// harness proves NewHandler tolerates a nil Client exactly as a free
+		// deployment does.
+		var client billing.Client
+		if o.billingProvider == billing.ProviderStripe {
+			client = h.stripe
+		}
+		provider, err := billing.NewProvider(billing.ProviderConfig{
+			Name:           o.billingProvider,
+			AppBaseURL:     srv.URL,
+			WebhookSecrets: []string{testWebhookSecret},
+			Prices:         prices,
+		}, h.billingStore, client)
+		if err != nil {
+			t.Fatalf("billing provider %q: %v", o.billingProvider, err)
+		}
+		h.billingProvider = provider
+		deps.Billing = billing.NewHandler(h.billingStore, client, prices, provider, billing.Config{
 			AppBaseURL:     srv.URL,
 			WebhookSecrets: []string{testWebhookSecret},
 			OrgRateLimit:   1000,

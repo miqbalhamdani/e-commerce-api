@@ -21,6 +21,7 @@ import (
 	"github.com/escape/e-commerce-api/media"
 	"github.com/escape/e-commerce-api/org"
 	"github.com/escape/e-commerce-api/plan"
+	"github.com/escape/e-commerce-api/platform"
 	"github.com/escape/e-commerce-api/product"
 	"github.com/escape/e-commerce-api/web"
 )
@@ -43,10 +44,27 @@ type Deps struct {
 	Importer *importer.Handler
 	Exporter *exporter.Handler
 
-	// Billing is nil when no Stripe key is configured. The billing routes —
-	// including the public webhook — are then simply absent rather than failing
-	// at request time, for the same reason Media's are.
+	// Billing is never nil in production. GET /billing is mounted in every
+	// deployment — it is the endpoint that tells the client whether this
+	// deployment sells anything — while checkout, portal and the public webhook
+	// are gated on the configured adapter's Caps inside Mount/MountPublic. The
+	// capability gate lives in ONE place, not in a nil check here.
+	//
+	// The nil checks that remain cover only "no billing handler was constructed
+	// at all", which cmd/api no longer produces but most test harnesses do.
 	Billing *billing.Handler
+
+	// PlatformPool is a SECOND pool, connected as app_platform. It is NOT optional:
+	// cmd/api refuses to boot without PLATFORM_DATABASE_URL (config.Load enforces
+	// it). A console that is quietly absent is how a deploy looks healthy while
+	// support has no tooling — the opposite of Media, whose routes are legitimately
+	// absent when object storage is unconfigured.
+	//
+	// Both fields are nonetheless nil-checked below, for the same reason Billing
+	// is: cmd/api always constructs them, but most test harnesses do not, and an
+	// unguarded method call on a nil *platform.Handler panics.
+	PlatformPool *pgxpool.Pool
+	Platform     *platform.Handler
 
 	// InviteMailer queues the invitation email. Nil in tests that do not care;
 	// an invitation is then created without a mail and the admin can Resend.
@@ -87,6 +105,14 @@ func New(d Deps) http.Handler {
 		auth.PastDueGrace = cfg.PastDueGrace
 	}
 
+	// GET /auth/me renders subscription.purchasable for EVERY role: the app-wide
+	// 402 modal renders for viewers, and /billing is admin-only, so a viewer can
+	// never learn it from there. Pinning it from the SAME Caps GET /billing reports
+	// is what stops the session and the billing screen disagreeing.
+	if d.Billing != nil {
+		auth.Purchasable = billing.Purchasable(d.Billing.Capabilities())
+	}
+
 	r := chi.NewRouter()
 	r.Use(web.RequestID, web.RealIP, web.Recoverer, web.SecureHeaders, web.CORS(cfg.AllowedOrigins))
 
@@ -120,6 +146,14 @@ func New(d Deps) http.Handler {
 			// session at all. The token is 32 random bytes, so this is not an
 			// enumeration oracle, and the limiter here fails CLOSED.
 			orgHandler.MountPublic(r)
+
+			// Track P — the three unauthenticated platform routes. They belong
+			// in this IP-limited group; the handler applies its own tighter,
+			// fail-CLOSED credential limits on top (5/min/IP and 10/hour/email
+			// hash on login, 5/min/IP on enrol, 5 attempts per TOTP challenge).
+			if d.Platform != nil {
+				d.Platform.MountPublic(r)
+			}
 		})
 
 		// Wave 3 — the Stripe webhook. Registered HERE, on its own, as one exact
@@ -135,8 +169,30 @@ func New(d Deps) http.Handler {
 		// The handler caps the body at 256 KiB, times out at 10s, verifies the
 		// HMAC signature before any database call, and takes its tenant only
 		// from the verified payload.
+		//
+		// It is now also capability-gated: an adapter that declares no webhooks
+		// registers no route at all, which is a registration-time decision and
+		// not a request-time string comparison.
 		if d.Billing != nil {
 			d.Billing.MountPublic(r)
+		}
+
+		// Track P — the impersonation bridge. This is the ONLY change to the
+		// tenant chain: one extra argument on the two authenticating groups.
+		// It lets an impersonating admin reach tenant routes through the
+		// identical middleware stack — as app_rw, with app.current_org set,
+		// under the same RLS policies.
+		//
+		// The fallback is consulted ONLY when the tenant access cookie is
+		// absent; a present-but-invalid tenant cookie is a 401, never an
+		// escalation into the platform path.
+		//
+		// NEVER assign the *Handler directly: a nil pointer in a non-nil
+		// interface is the classic Go trap and would panic on every request
+		// with no access cookie.
+		var platformFallback web.IdentityFallback
+		if d.Platform != nil {
+			platformFallback = d.Platform
 		}
 
 		// Authenticated but NOT tenant-scoped. POST /invitations/accept is
@@ -147,14 +203,14 @@ func New(d Deps) http.Handler {
 		// writes to the inviting one. The handler establishes the target
 		// tenant itself, from the invitation row, once the token is proven.
 		r.Group(func(r chi.Router) {
-			r.Use(web.Authenticate(d.Codec, d.Store.Epoch))
+			r.Use(web.AuthenticateWith(d.Codec, d.Store.Epoch, platformFallback))
 			r.Use(web.RateLimitUser(limiter, cfg.RateLimitUser))
 			r.Use(web.CSRF(cfg.AllowedOrigins))
 			orgHandler.MountSession(r)
 		})
 
 		r.Group(func(r chi.Router) {
-			r.Use(web.Authenticate(d.Codec, d.Store.Epoch))
+			r.Use(web.AuthenticateWith(d.Codec, d.Store.Epoch, platformFallback))
 			r.Use(web.RateLimitUser(limiter, cfg.RateLimitUser))
 			r.Use(web.CSRF(cfg.AllowedOrigins))
 			r.Use(web.Tenant(d.Pool, web.TenantConfig{PastDueGrace: cfg.PastDueGrace}))
@@ -197,6 +253,21 @@ func New(d Deps) http.Handler {
 			// everyone.
 			orgHandler.Mount(r)
 		})
+
+		// Track P — the platform console. A FOURTH top-level group, and
+		// deliberately not a variant of the tenant chain: there is no
+		// web.Tenant and no web.ReadOnlyGuard here. No /admin route touches a
+		// tenant table through app_rw except via an explicit db.WithTenantTxAs
+		// inside the handler's own store call, scoped to exactly one
+		// organization.
+		if d.Platform != nil {
+			r.Group(func(r chi.Router) {
+				r.Use(d.Platform.Authenticate())    // platform codec + session row + role
+				r.Use(d.Platform.RateLimitAdmin())  // 100/min keyed on admin id, fails open
+				r.Use(web.CSRF(cfg.AllowedOrigins)) // picks __Host-pcsrf from the aud claim
+				d.Platform.MountAdmin(r)            // routes name their own roles
+			})
+		}
 	})
 
 	return r

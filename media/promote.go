@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/escape/e-commerce-api/internal/blob"
 	"github.com/escape/e-commerce-api/web"
 )
 
@@ -100,20 +101,20 @@ func (h *Handler) Promote(ctx context.Context, orgID uuid.UUID, key string, opt 
 	}
 
 	// 3. Re-verify size at the source.
-	size, _, err := h.storage.Head(ctx, key)
+	info, err := h.storage.Head(ctx, key)
 	if err != nil {
-		if errors.Is(err, ErrNotFound) {
+		if errors.Is(err, blob.ErrNotFound) {
 			return Promoted{}, errUploadNotFound()
 		}
 		return Promoted{}, err
 	}
-	if size > opt.MaxBytes {
+	if info.Size > opt.MaxBytes {
 		h.discard(ctx, key)
-		return Promoted{}, errPromoteTooLarge(size, opt.MaxBytes)
+		return Promoted{}, errPromoteTooLarge(info.Size, opt.MaxBytes)
 	}
 
 	// 4. Sniff the actual bytes, and require them to match the declaration.
-	head, err := h.storage.GetRange(ctx, key, SniffHeadBytes)
+	head, err := h.storage.GetRange(ctx, key, 0, SniffHeadBytes-1)
 	if err != nil {
 		return Promoted{}, err
 	}
@@ -148,7 +149,7 @@ func (h *Handler) Promote(ctx context.Context, orgID uuid.UUID, key string, opt 
 		return Promoted{}, err
 	}
 	dst := "orgs/" + orgID.String() + "/" + opt.Prefix + "/" + token + "/orig." + detected.Ext
-	if err := h.storage.Promote(ctx, key, dst, detected.MIME); err != nil {
+	if err := h.storage.Copy(ctx, key, dst, blob.CopyOptions{ContentType: detected.MIME}); err != nil {
 		return Promoted{}, err
 	}
 	h.discard(ctx, key)
@@ -159,7 +160,7 @@ func (h *Handler) Promote(ctx context.Context, orgID uuid.UUID, key string, opt 
 		ContentType: detected.MIME,
 		Width:       pw,
 		Height:      ph,
-		Bytes:       size,
+		Bytes:       info.Size,
 	}, nil
 }
 

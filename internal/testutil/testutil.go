@@ -160,6 +160,13 @@ var TenantTables = []string{
 	// event arriving before we know the org is a fact about the RESOLUTION step
 	// (billing_org_for_customer, SECURITY DEFINER), not about the write.
 	"billing_events",
+	// wave 3 — feature flags (migration 0008). organization_features is a SPARSE
+	// override table: a row means an explicit platform-admin choice, its absence
+	// means the shipped default from feature/features.json. It is tenant-owned
+	// and written only through db.WithTenantTxAs for the ONE target organization
+	// — the platform admin re-enters under a tenant it already proved, so the
+	// standard policy applies to its writes exactly as to a request's.
+	"organization_features",
 }
 
 // LiveTenantTables returns the subset of TenantTables that actually exists in
@@ -489,6 +496,27 @@ func seedOrg(t *testing.T, ctx context.Context, d *DB, name, slug string) Org {
 			"evt_seed_"+slug, org.ID,
 			"0000000000000000000000000000000000000000000000000000000000000000"); err != nil {
 			t.Fatalf("testutil: seed billing_events %s: %v", name, err)
+		}
+	}
+
+	// organization_features (migration 0008). Same reason as everything above:
+	// ISO-T06 proves RLS by asserting a zero result, and a zero result from an
+	// empty table proves nothing. Seeded ASYMMETRICALLY — Org A gets
+	// variants = true, Org B gets variants = false — because ISO-T11 asks
+	// whether one org's flags leak into the other's resolution, and identical
+	// values would make a leak look like a correct answer.
+	var hasFeatures bool
+	if err := d.AdminPool.QueryRow(ctx,
+		`select to_regclass('organization_features') is not null`).Scan(&hasFeatures); err != nil {
+		t.Fatalf("testutil: probe organization_features: %v", err)
+	}
+	if hasFeatures {
+		if _, err := d.AdminPool.Exec(ctx, `
+			insert into organization_features (organization_id, feature, enabled)
+			values ($1, 'variants', $2)
+			    on conflict (organization_id, feature) do update set enabled = excluded.enabled`,
+			org.ID, slug == "org-a"); err != nil {
+			t.Fatalf("testutil: seed organization_features %s: %v", name, err)
 		}
 	}
 

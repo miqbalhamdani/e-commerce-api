@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -51,22 +52,30 @@ type row struct {
 	CustomerID        *string
 	SubscriptionID    *string
 	PriceID           *string
+	// Provider is the adapter that owns this row (migration 0007). It is
+	// PER-ROW and can legitimately read "stripe" on an old row while the
+	// deployment runs "manual" — that combination is exactly what the
+	// discriminator exists to express.
+	Provider string
 }
 
 const selectRowSQL = `
 	select plan::text, status::text, current_period_end, past_due_since,
 	       cancel_at_period_end, stripe_customer_id, stripe_subscription_id,
-	       stripe_price_id
+	       stripe_price_id, provider
 	  from subscriptions
 	 where organization_id = app_current_org()`
 
 func readRow(ctx context.Context, tx pgx.Tx) (row, error) {
 	var r row
 	err := tx.QueryRow(ctx, selectRowSQL).Scan(&r.Plan, &r.Status, &r.CurrentPeriodEnd,
-		&r.PastDueSince, &r.CancelAtPeriodEnd, &r.CustomerID, &r.SubscriptionID, &r.PriceID)
+		&r.PastDueSince, &r.CancelAtPeriodEnd, &r.CustomerID, &r.SubscriptionID, &r.PriceID,
+		&r.Provider)
 	if errors.Is(err, pgx.ErrNoRows) {
-		// An organization with no subscriptions row is Free by definition.
-		return row{Plan: string(plan.CodeFree), Status: "active"}, nil
+		// An organization with no subscriptions row is Free by definition, and
+		// owned by nobody — which is what the column's own DEFAULT says too, so
+		// the read side and the write side agree.
+		return row{Plan: string(plan.CodeFree), Status: "active", Provider: ProviderManual}, nil
 	}
 	return r, err
 }
@@ -98,6 +107,7 @@ func (s *Store) summaryOf(r row, u map[plan.Resource]plan.UsageEntry) Summary {
 	out := Summary{
 		Plan:              plan.Code(r.Plan),
 		Status:            r.Status,
+		Provider:          r.Provider,
 		CurrentPeriodEnd:  r.CurrentPeriodEnd,
 		CancelAtPeriodEnd: r.CancelAtPeriodEnd,
 		PastDueSince:      r.PastDueSince,
@@ -433,6 +443,7 @@ const updateSubscriptionSQL = `
 	       stripe_price_id        = coalesce($6, stripe_price_id),
 	       stripe_subscription_id = coalesce($7, stripe_subscription_id),
 	       stripe_customer_id     = coalesce($8, stripe_customer_id),
+	       provider               = 'stripe',
 	       last_synced_at         = now()
 	 where organization_id = app_current_org()`
 
@@ -517,6 +528,185 @@ func (s *Store) Apply(ctx context.Context, orgID uuid.UUID, in intent, sub *Subs
 		}
 		return OutcomeApplied, nil
 	})
+}
+
+// ---------------------------------------------------------------------------
+// Manual plan assignment — the platform-admin write path
+// ---------------------------------------------------------------------------
+
+// ErrNoBillingAccount means the organization never went through Checkout, so
+// there is no provider-side account to manage.
+var ErrNoBillingAccount = errors.New("billing: no billing account for this organization")
+
+const selectOrgSQL = `select 1 from organizations where id = app_current_org()`
+
+// assignPlanSQL is the ONE SQL statement for a manual plan assignment.
+//
+// The UPSERT matters: an organization created before this feature, or one whose
+// subscriptions row was never written, must not make assignment fail. readRow
+// already treats a missing row as Free; the write side has to agree.
+//
+// Note what is NOT in the SET list: stripe_customer_id, stripe_subscription_id,
+// stripe_price_id, current_period_end, past_due_since, cancel_at_period_end and
+// last_synced_at. A manual assignment is not a statement about a payment
+// provider's state.
+const assignPlanSQL = `
+	insert into subscriptions
+	    (organization_id, plan, status, provider,
+	     assigned_by_admin_id, assigned_reason, assigned_at)
+	values (app_current_org(), $1::plan_code, $2::subscription_status, $3, $4, $5, now())
+	on conflict (organization_id) do update
+	   set plan                 = excluded.plan,
+	       status               = excluded.status,
+	       provider             = excluded.provider,
+	       assigned_by_admin_id = excluded.assigned_by_admin_id,
+	       assigned_reason      = excluded.assigned_reason,
+	       assigned_at          = excluded.assigned_at
+	returning assigned_at`
+
+// AssignPlan is the ONE SQL path for a manual plan assignment. It runs inside
+// db.WithTenantTxAs as app_rw (NOBYPASSRLS) with app.current_org pinned to
+// orgID, so it can write exactly ONE organization — the one it was handed — and
+// RLS enforces that rather than an application check that could be forgotten.
+//
+// It is NOT app_platform, which holds no grant on tenant tables, and no
+// BYPASSRLS role is involved, so the tenant-isolation suite keeps its full
+// value.
+//
+// platform_audit_logs is written by the CALLER, after this returns: it is a
+// platform table, app_rw has no grant on it, and it is a different transaction
+// on a different role.
+//
+// Idempotency: assigning the plan an organization is already on is a SUCCESS
+// with no diff — no activity row, Warnings still computed, assigned_* still
+// refreshed. It is not a 409.
+func (s *Store) AssignPlan(ctx context.Context, orgID uuid.UUID, target plan.Code,
+	status SubscriptionStatus, by Assignment, provider string) (SetPlanResult, error) {
+	if orgID == uuid.Nil {
+		return SetPlanResult{}, ErrOrgNotFound
+	}
+	if err := ValidateAssignment(by); err != nil {
+		return SetPlanResult{}, err
+	}
+	if !ValidProviderName(provider) {
+		return SetPlanResult{}, fmt.Errorf("billing: refusing to store provider name %q", provider)
+	}
+	reason := strings.TrimSpace(by.Reason)
+
+	return db.WithTenantTxAs(ctx, s.pool, orgID, uuid.Nil, func(tx pgx.Tx) (SetPlanResult, error) {
+		// 1. Prove the organization exists. A missing subscriptions row is NOT
+		//    "not found" — it is upserted below — so "org exists but has no
+		//    subscription" is never distinguishable from "org exists on Free".
+		var probe int
+		if err := tx.QueryRow(ctx, selectOrgSQL).Scan(&probe); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return SetPlanResult{}, ErrOrgNotFound
+			}
+			return SetPlanResult{}, fmt.Errorf("billing: read organization: %w", err)
+		}
+
+		cur, err := readRow(ctx, tx)
+		if err != nil {
+			return SetPlanResult{}, err
+		}
+		before := PlanState{
+			Plan:     plan.Code(cur.Plan),
+			Status:   SubscriptionStatus(cur.Status),
+			Provider: cur.Provider,
+		}
+
+		// 2. Upsert the projection plus the attribution.
+		var assignedAt time.Time
+		if err := tx.QueryRow(ctx, assignPlanSQL, string(target), string(status), provider,
+			by.AdminID, reason).Scan(&assignedAt); err != nil {
+			return SetPlanResult{}, fmt.Errorf("billing: assign plan: %w", err)
+		}
+
+		// 3. Warnings come from plan.Usage in the SAME transaction, so the
+		//    warning and the assignment describe one instant. plan.Usage is the
+		//    single authority for every quota number (ADR 0024) — there is no
+		//    per-feature count here.
+		usage, err := plan.Usage(ctx, tx)
+		if err != nil {
+			return SetPlanResult{}, err
+		}
+		warnings := usageWarnings(target, status, usage)
+
+		// 4. Repudiation defence, same transaction: a rolled-back assignment
+		//    leaves no activity row, so a logged change was definitely applied.
+		after := PlanState{Plan: target, Status: status, Provider: provider}
+		if before.Plan != after.Plan || before.Status != after.Status {
+			diff := activity.Diff{}
+			if before.Plan != after.Plan {
+				diff["plan"] = activity.Change{Old: string(before.Plan), New: string(after.Plan)}
+			}
+			if before.Status != after.Status {
+				diff["status"] = activity.Change{Old: string(before.Status), New: string(after.Status)}
+			}
+			if err := activity.Record(ctx, tx, activity.EntityOrganization, orgID,
+				activity.ActionUpdated, diff); err != nil {
+				return SetPlanResult{}, fmt.Errorf("billing: record activity: %w", err)
+			}
+		}
+
+		return SetPlanResult{
+			Before:     before,
+			After:      after,
+			AssignedAt: assignedAt.UTC(),
+			Warnings:   warnings,
+		}, nil
+	})
+}
+
+// usageWarnings turns the shared overLimit helper — the same one the downgrade
+// guard uses — into the non-blocking warnings API Spec §10.3 returns.
+//
+// It is never nil: an empty slice serialises as [], and the platform console
+// renders "warnings" unconditionally.
+//
+// A canceled subscription reports Free limits (plan.For), so a Cancel is
+// measured against Free rather than against the plan being left.
+func usageWarnings(target plan.Code, status SubscriptionStatus,
+	usage map[plan.Resource]plan.UsageEntry) []Warning {
+	effective := target
+	if status == StatusSubCanceled {
+		effective = plan.CodeFree
+	}
+	blocked := overLimit(effective, usage)
+	out := make([]Warning, 0, len(blocked))
+	for _, b := range blocked {
+		out = append(out, Warning{
+			Code:     WarningUsageExceedsLimit,
+			Resource: b.Resource,
+			Used:     b.Used,
+			Limit:    b.Limit,
+			Message: fmt.Sprintf("This organization has %d %s, which is over the %s plan limit of %d. Nothing was removed; new %s cannot be created until usage is back under the limit.",
+				b.Used, b.Resource, plan.For(string(effective)).Label, b.Limit, b.Resource),
+		})
+	}
+	return out
+}
+
+// StripeKeysFor returns the Stripe correlation keys for one organization,
+// read inside that organization's tenant transaction. It exists for the stripe
+// adapter's port methods, which are handed an OrgRef rather than a request
+// context carrying a tenant.
+func (s *Store) StripeKeysFor(ctx context.Context, orgID uuid.UUID) (customerID, subscriptionID string, err error) {
+	if orgID == uuid.Nil {
+		return "", "", ErrOrgNotFound
+	}
+	type keys struct{ customer, subscription string }
+	out, err := db.WithTenantTxAs(ctx, s.pool, orgID, uuid.Nil, func(tx pgx.Tx) (keys, error) {
+		r, err := readRow(ctx, tx)
+		if err != nil {
+			return keys{}, err
+		}
+		return keys{customer: fmtStr(r.CustomerID), subscription: fmtStr(r.SubscriptionID)}, nil
+	})
+	if err != nil {
+		return "", "", err
+	}
+	return out.customer, out.subscription, nil
 }
 
 // Drift reports how the local projection differed from authoritative Stripe

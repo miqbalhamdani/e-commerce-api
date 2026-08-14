@@ -32,19 +32,43 @@ type Config struct {
 // Handler holds the three authenticated routes and the one public one. It never
 // writes SQL.
 type Handler struct {
-	store   *Store
-	client  Client
-	prices  *PriceMap
-	cfg     Config
-	limiter *web.Limiter
+	store  *Store
+	client Client
+	prices *PriceMap
+	// provider is the configured adapter. Its Caps decide which routes are
+	// registered at all, and Purchasable(Caps) is what GET /billing reports.
+	provider Provider
+	cfg      Config
+	limiter  *web.Limiter
 }
 
 // NewHandler builds the handler.
-func NewHandler(store *Store, client Client, prices *PriceMap, cfg Config, limiter *web.Limiter) *Handler {
+//
+// client may be nil (there is no Stripe client under BILLING_PROVIDER=manual);
+// every use of it lives inside Checkout, Portal and fetch, none of which are
+// mounted when the provider declares no hosted flow and no webhooks. Nothing
+// here dereferences it.
+func NewHandler(store *Store, client Client, prices *PriceMap, provider Provider,
+	cfg Config, limiter *web.Limiter) *Handler {
 	if cfg.OrgRateLimit <= 0 {
 		cfg.OrgRateLimit = 10
 	}
-	return &Handler{store: store, client: client, prices: prices, cfg: cfg, limiter: limiter}
+	if prices == nil {
+		prices = EmptyPriceMap()
+	}
+	return &Handler{store: store, client: client, prices: prices, provider: provider,
+		cfg: cfg, limiter: limiter}
+}
+
+// Capabilities exposes the configured adapter's capabilities, so server.New can
+// pin auth's session-level `purchasable` from the SAME value GET /billing
+// reports. Pinning it in one place is what stops the session and the billing
+// screen disagreeing.
+func (h *Handler) Capabilities() Caps {
+	if h.provider == nil {
+		return Caps{}
+	}
+	return h.provider.Capabilities()
 }
 
 // MountPublic registers the webhook route.
@@ -61,15 +85,20 @@ func NewHandler(store *Store, client Client, prices *PriceMap, cfg Config, limit
 //     differently. Here chi's route table is the only thing deciding, and the
 //     router's own normalisation selects the handler — the same normalisation
 //     for everyone.
+//
 //  2. The exempt route is ONE exact path with ONE exact method. GET on it 404s.
 //     There is no wildcard and no /billing/webhooks/*.
+//
 //  3. Verification is unconditional and first. There is no branch that skips it.
+//
 //  4. Tenant comes only from the signed payload, applied through
 //     db.WithTenantTxAs, so RLS is enforced on the webhook's writes identically
 //     to a normal request.
+//
 //  5. CSRF is irrelevant and its absence is not a hole: CSRF protects
 //     cookie-authenticated requests, and this route ignores cookies entirely. A
 //     forged browser request gains nothing because it fails verification.
+//
 //  6. No rate limiter, deliberately. web.RateLimitIP FAILS CLOSED, so a Redis
 //     blip would drop legitimate payment events — and a dropped
 //     invoice.payment_failed means an org silently keeps paid limits it is not
@@ -77,28 +106,72 @@ func NewHandler(store *Store, client Client, prices *PriceMap, cfg Config, limit
 //     one HMAC comparison and zero database work, and the body is capped at
 //     256 KiB with a 10s handler timeout. Volumetric protection belongs at the
 //     edge, not in a fail-closed limiter in front of the money path.
+//
+//  7. It is CAPABILITY-GATED (wave 3b). An adapter that declares no webhooks
+//     gets no route at all: no handler, no body read, no HMAC comparison, no
+//     database statement. Spoofing, tampering and DoS against this path all
+//     resolve to a 404 produced by the router before any billing code runs —
+//     a strict reduction in surface, not a weakening.
+//
+//     The path is a LITERAL built from a validated name (^[a-z][a-z0-9_]{0,31}$,
+//     enforced in NewProvider and again in config.Load), never a chi URL
+//     parameter. Do not write "/billing/webhooks/{provider}" and dispatch on
+//     chi.URLParam: that turns one exact path into a wildcard that accepts
+//     every provider name, including ones with no configured secret, and
+//     reintroduces exactly the normalisation-mismatch class point 1 above
+//     eliminates. API Spec §8 writes {provider} as documentation notation for
+//     "one path per adapter", not as a routing wildcard.
+//
+//     The gate is a REGISTRATION-time decision, not a request-time string
+//     comparison, so it cannot be defeated by `//`, `%2f`, `..`, a trailing `;`
+//     or a case difference — it never inspects a path at all.
 func (h *Handler) MountPublic(r chi.Router) {
-	r.Post("/billing/webhooks/stripe", h.StripeWebhook)
+	if !h.Capabilities().Webhooks {
+		return
+	}
+	// Under `stripe` this is "/billing/webhooks/stripe" — byte-identical to the
+	// route this feature has always registered.
+	r.Post("/billing/webhooks/"+h.provider.Name(), h.StripeWebhook)
 }
 
-// Mount registers the three authenticated routes.
+// Mount registers the authenticated routes, gated on the adapter's Caps.
+//
+// GET /billing is UNCONDITIONAL. It is the endpoint that tells the client this
+// deployment does not sell, so it can never be the thing that is missing.
+// Checkout and Portal exist only where the adapter declares a hosted flow;
+// otherwise they are absent from chi's route table and answer the standard 404,
+// whose message must stay generic — it must not say "billing is disabled" and
+// must never name the provider.
 //
 // web.ReadOnlyGuard is deliberately NOT mounted: a past-due organization must be
 // able to pay its way out. RBAC is admin-only — a flat allowlist with no
 // hierarchy, per the contract's RBAC matrix.
 func (h *Handler) Mount(r chi.Router) {
+	caps := h.Capabilities()
 	r.With(web.RequireRole(web.RoleAdmin)).Get("/billing", h.Get)
-	r.With(web.RequireRole(web.RoleAdmin)).Post("/billing/checkout", h.Checkout)
-	r.With(web.RequireRole(web.RoleAdmin)).Post("/billing/portal", h.Portal)
+	if caps.HostedCheckout {
+		r.With(web.RequireRole(web.RoleAdmin)).Post("/billing/checkout", h.Checkout)
+	}
+	if caps.HostedPortal {
+		r.With(web.RequireRole(web.RoleAdmin)).Post("/billing/portal", h.Portal)
+	}
 }
 
 // Get renders GET /billing.
+//
+// `usage` is uncached and computed in the read's own transaction; `purchasable`
+// is stamped on here from the adapter's Caps and must never be cached
+// separately from the body it arrives in — hence no-store. The only cached plan
+// artefact remains GET /v1/plans, which is the price catalogue and carries no
+// `purchasable`.
 func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 	out, err := h.store.Snapshot(r.Context())
 	if err != nil {
 		web.ErrorFrom(w, r, err)
 		return
 	}
+	out.Purchasable = Purchasable(h.Capabilities())
+	w.Header().Set("Cache-Control", "no-store")
 	web.JSON(w, http.StatusOK, out)
 }
 
@@ -359,6 +432,24 @@ func (h *Handler) allowOrg(r *http.Request, orgID uuid.UUID, w http.ResponseWrit
 }
 
 func (h *Handler) stripeError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, ErrUnsupported) {
+		// Defence in depth for the case where a future adapter declares a
+		// capability it does not implement. The "route not mounted" answer and
+		// the "adapter says no" answer must be INDISTINGUISHABLE: distinguishing
+		// them tells a prober which adapter is configured. Never 500/501/503 —
+		// this is not transient and must not invite a retry — and the provider
+		// name never appears in the body.
+		slog.WarnContext(r.Context(), "billing_provider_unsupported",
+			"request_id", web.RequestIDOf(r.Context()),
+			"provider", h.provider.Name(), "op", r.URL.Path)
+		web.ErrorFrom(w, r, web.NotFound("Resource"))
+		return
+	}
+	if errors.Is(err, ErrNoBillingAccount) {
+		web.ErrorFrom(w, r, web.Conflict("There is no billing account to manage yet.",
+			map[string]string{"issue": "no_stripe_customer"}))
+		return
+	}
 	if errors.Is(err, ErrStripeUnavailable) {
 		slog.ErrorContext(r.Context(), "billing_stripe_unavailable",
 			"request_id", web.RequestIDOf(r.Context()), "error", err.Error())

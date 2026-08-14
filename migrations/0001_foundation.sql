@@ -281,7 +281,16 @@ RESET ROLE;
 
 -- ---------------------------------------------------------------------------
 -- 9. SECURITY DEFINER escape hatches, owned by app_definer.
---    There are exactly FOUR. Adding a fifth requires a security review.
+--    This file creates FOUR of them. It is NOT the whole list — the register in
+--    ADR 0025 is the authority, and the closed list is asserted by ISO-T12.
+--    (The comment here used to read "there are exactly FOUR", which stopped
+--    being true when 0005 added csv_reap_stale / csv_due_queued, 0006 added
+--    billing_org_for_customer, and 0009 added platform_org_search /
+--    platform_set_org_lifecycle. Nine as of 0009. ISO-T12 also enumerates every
+--    view with security_invoker = off, because a view executes as its owner and
+--    leaks rows exactly as a function can.)
+--
+--    Created here:
 --      resolve_membership          — role for one (user, org) pair
 --      resolve_pending_invitation  — live invite for an email/token at signup
 --      accept_invitation           — marks one pending invite accepted

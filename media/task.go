@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/escape/e-commerce-api/auth"
+	"github.com/escape/e-commerce-api/internal/blob"
 )
 
 // Task types. The convention — "<feature>:<verb>", lowercase, colon-separated,
@@ -95,7 +96,7 @@ func NewPurgeTask(ids []int64) (*asynq.Task, error) {
 type Deps struct {
 	Pool    *pgxpool.Pool
 	Store   *Store
-	Storage *Storage
+	Storage blob.Store
 	Client  *asynq.Client
 	// Concurrency caps simultaneous decodes. imaging decodes to image.NRGBA at
 	// 4 bytes/pixel, so a 24 MP JPEG costs ~96 MB RSS. Four at a time bounds
@@ -161,9 +162,9 @@ func (w *Worker) HandleThumbnail(ctx context.Context, t *asynq.Task) error {
 		return err
 	}
 
-	original, err := w.deps.Storage.Get(ctx, target.StorageKey)
+	original, err := blob.ReadAll(ctx, w.deps.Storage, target.StorageKey, MaxImageBytes)
 	if err != nil {
-		if errors.Is(err, ErrNotFound) {
+		if errors.Is(err, blob.ErrNotFound) {
 			return fmt.Errorf("media: object %s is gone: %w", target.StorageKey, asynq.SkipRetry)
 		}
 		return err
@@ -184,10 +185,12 @@ func (w *Worker) HandleThumbnail(ctx context.Context, t *asynq.Task) error {
 	thumbKey := VariantKey(target.StorageKey, ThumbSize, variants.Ext)
 	displayKey := VariantKey(target.StorageKey, DisplaySize, variants.Ext)
 
-	if err := w.deps.Storage.Put(ctx, thumbKey, variants.MIME, variants.Thumb); err != nil {
+	if err := w.deps.Storage.Put(ctx, thumbKey, bytes.NewReader(variants.Thumb),
+		blob.PutOptions{ContentType: variants.MIME}); err != nil {
 		return err
 	}
-	if err := w.deps.Storage.Put(ctx, displayKey, variants.MIME, variants.Display); err != nil {
+	if err := w.deps.Storage.Put(ctx, displayKey, bytes.NewReader(variants.Display),
+		blob.PutOptions{ContentType: variants.MIME}); err != nil {
 		return err
 	}
 

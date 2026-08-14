@@ -17,7 +17,7 @@ import (
 	"github.com/escape/e-commerce-api/auth"
 	"github.com/escape/e-commerce-api/dashboard"
 	"github.com/escape/e-commerce-api/db"
-	"github.com/escape/e-commerce-api/internal/objstore"
+	"github.com/escape/e-commerce-api/internal/blob"
 	"github.com/escape/e-commerce-api/plan"
 	"github.com/escape/e-commerce-api/web"
 )
@@ -76,7 +76,7 @@ func NewReapTask() *asynq.Task {
 type Deps struct {
 	Pool    *pgxpool.Pool
 	Store   *Store
-	Objects *objstore.Store
+	Objects blob.Store
 	Client  *asynq.Client
 	Slots   *Slots
 	// Concurrency caps simultaneous imports. Each job holds ~10 MiB steady and
@@ -186,9 +186,9 @@ type runState struct {
 }
 
 func (w *Worker) run(ctx context.Context, p ProcessPayload, item WorkItem) error {
-	body, err := w.deps.Objects.GetStream(ctx, item.FileKey)
+	body, err := w.deps.Objects.Get(ctx, item.FileKey)
 	if err != nil {
-		if errors.Is(err, objstore.ErrNotFound) {
+		if errors.Is(err, blob.ErrNotFound) {
 			return w.fail(ctx, p, item, FailSourceUnreadable,
 				"The uploaded file is no longer available. Upload it again.", true)
 		}

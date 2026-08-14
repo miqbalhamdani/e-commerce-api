@@ -8,7 +8,13 @@ services:
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: ecommerce
     ports:
-      - "5432:5432"
+      # 5433 on the host, NOT 5432. A native Postgres on this machine binds the
+      # loopback, and a loopback binding beats this container's 0.0.0.0 one — so
+      # while both are up, `localhost:5432` silently reaches the native install
+      # and this container is unreachable by the name everything configures. The
+      # failure mode is a schema that looks unmigrated and roles that look
+      # missing, on a container that is running and healthy.
+      - "5433:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       # 0001 runs as the superuser on first boot because it creates roles.

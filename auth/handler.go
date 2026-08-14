@@ -198,6 +198,26 @@ func (h *Handler) ResetPassword(w http.ResponseWriter, r *http.Request) {
 // Me — GET /auth/me. The frontend's session probe.
 func (h *Handler) Me(w http.ResponseWriter, r *http.Request) {
 	ident := web.MustIdent(r.Context())
+	// A request travelling the impersonation path has no users row and no
+	// memberships row, by design. Me's user lookup would 401 it, and the tenant
+	// shell would be unable to render for a support session at all.
+	if imp, impersonating := web.ImpersonationFrom(r.Context()); impersonating {
+		out, err := h.store.MeImpersonated(r.Context(), imp.OrgID, imp.Email)
+		if err != nil {
+			web.ErrorFrom(w, r, err)
+			return
+		}
+		// The tenant shell renders its support banner from this (PRD SU-43).
+		out.Impersonation = &ImpersonationState{
+			ID:           imp.ID,
+			Organization: OrgRef{ID: imp.OrgID, Name: imp.OrgName},
+			Writable:     imp.Writable,
+			StartedAt:    imp.StartedAt,
+			ExpiresAt:    imp.ExpiresAt,
+		}
+		web.JSON(w, http.StatusOK, out)
+		return
+	}
 	out, err := h.store.Me(r.Context(), ident.UserID, ident.OrgID)
 	if err != nil {
 		web.ErrorFrom(w, r, err)

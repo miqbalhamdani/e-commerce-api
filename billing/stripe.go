@@ -158,6 +158,18 @@ func NewPriceMap(prices map[plan.Code]string) (*PriceMap, error) {
 	return m, nil
 }
 
+// EmptyPriceMap returns a valid, empty PriceMap.
+//
+// It exists because NewPriceMap fails CLOSED by design — it errors when any
+// non-free plan lacks a price id — and calling it in a deployment that sells
+// nothing would make a free platform refuse to boot. Store.project dereferences
+// s.prices, so a literal nil *PriceMap must never be passed to NewStore: with
+// this constructor an unknown price id is a lookup MISS, and PlanFor correctly
+// returns (free, false).
+func EmptyPriceMap() *PriceMap {
+	return &PriceMap{toPrice: map[plan.Code]string{}, toPlan: map[string]plan.Code{}}
+}
+
 // PriceFor returns the Stripe price id for a plan code.
 func (m *PriceMap) PriceFor(code plan.Code) (string, bool) {
 	id, ok := m.toPrice[code]

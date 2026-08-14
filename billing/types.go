@@ -27,9 +27,21 @@ type Usage struct {
 // Never returned: stripe_customer_id, stripe_subscription_id, stripe_price_id.
 // They are internal correlation keys; the browser has no use for them and they
 // are useful to an attacker probing the Stripe account.
+// Two fields are additive (wave 3b, billing-port):
+//
+//   - provider is PER-ROW: it names the adapter whose identifier columns are
+//     authoritative for this subscription, and can legitimately read "stripe"
+//     on an old row while the deployment runs "manual". Informational only —
+//     never branch on it.
+//   - purchasable is PER-DEPLOYMENT: it is Purchasable(provider.Capabilities()),
+//     stamped on by Handler.Get, and it is the client's single switch. It is
+//     never read from the database and never cached separately from the body it
+//     arrives in.
 type Summary struct {
 	Plan              plan.Code  `json:"plan"`
 	Status            string     `json:"status"`
+	Provider          string     `json:"provider"`
+	Purchasable       bool       `json:"purchasable"`
 	CurrentPeriodEnd  *time.Time `json:"current_period_end"`
 	CancelAtPeriodEnd bool       `json:"cancel_at_period_end"`
 	PastDueSince      *time.Time `json:"past_due_since"`

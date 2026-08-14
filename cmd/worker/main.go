@@ -19,9 +19,10 @@ import (
 	"github.com/escape/e-commerce-api/billing"
 	"github.com/escape/e-commerce-api/db"
 	"github.com/escape/e-commerce-api/exporter"
+	"github.com/escape/e-commerce-api/feature"
 	"github.com/escape/e-commerce-api/importer"
+	"github.com/escape/e-commerce-api/internal/blob"
 	"github.com/escape/e-commerce-api/internal/config"
-	"github.com/escape/e-commerce-api/internal/objstore"
 	"github.com/escape/e-commerce-api/media"
 	"github.com/escape/e-commerce-api/plan"
 )
@@ -35,7 +36,13 @@ func main() {
 }
 
 func run() error {
-	cfg, err := config.Load()
+	// Billing is required for the reconcile schedule. Platform is NOT: the
+	// worker opens no platform pool and mounts no platform routes, so demanding
+	// a live app_platform DSN and the platform signing secret here would put the
+	// platform credential in a process that never uses it.
+	cfg, err := config.Load(config.Requirements{
+		Tenant: true, Storage: true, Billing: true,
+	})
 	if err != nil {
 		return err
 	}
@@ -46,6 +53,15 @@ func run() error {
 		return err
 	}
 	defer pool.Close()
+
+	// Refuse to start when migration 0008 has not been applied. A task that
+	// legitimately needs flags calls feature.Resolve inside its own
+	// auth.RunAsTenant transaction and that query names the same table, so an
+	// absent organization_features table is a total outage rather than one
+	// broken feature — and there is no runtime migrator to catch it later.
+	if err := feature.EnsureSchema(ctx, pool); err != nil {
+		return err
+	}
 
 	redisOpt, err := redis.ParseURL(cfg.RedisURL)
 	if err != nil {
@@ -78,33 +94,25 @@ func run() error {
 	// Wave 2 — media. One line per feature; the task logic lives in the
 	// feature's own package.
 	if cfg.Storage.Bucket != "" {
-		storage, err := media.NewStorage(media.StorageConfig(cfg.Storage))
+		// ONE store for media, imports and exports — see cmd/api/main.go.
+		store, err := blob.OpenValidated(blob.Config(cfg.Storage))
 		if err != nil {
 			return err
 		}
 		media.RegisterTasks(mux, media.Deps{
-			Pool: pool, Store: media.NewStore(pool), Storage: storage,
+			Pool: pool, Store: media.NewStore(pool), Storage: store,
 			Client: asynqClient, Concurrency: 4,
 		})
 
 		// Wave 3 — CSV import/export. One line per feature; the task logic lives
 		// in the feature's own package.
-		objects, err := objstore.New(objstore.Config{
-			Bucket: cfg.Storage.Bucket, Region: cfg.Storage.Region,
-			Endpoint: cfg.Storage.Endpoint, AccessKey: cfg.Storage.AccessKey,
-			SecretKey: cfg.Storage.SecretKey, PathStyle: cfg.Storage.PathStyle,
-			SSE: cfg.Storage.SSE,
-		})
-		if err != nil {
-			return err
-		}
 		slots := importer.NewSlots(rdb)
 		importWorker := importer.RegisterTasks(mux, importer.Deps{
-			Pool: pool, Objects: objects, Client: asynqClient,
+			Pool: pool, Objects: store, Client: asynqClient,
 			Slots: slots, Concurrency: 4,
 		})
 		exportWorker := exporter.RegisterTasks(mux, exporter.Deps{
-			Pool: pool, Objects: objects, Client: asynqClient,
+			Pool: pool, Objects: store, Client: asynqClient,
 			Slots: slots, Concurrency: 2,
 		})
 		// One sweeper covers both features. The hook keeps the dependency
@@ -118,7 +126,11 @@ func run() error {
 	// path the webhook uses, so there is no second write path to keep in sync.
 	// It never writes to Stripe — a reconciler that pushes to Stripe is a
 	// reconciler that can double-charge.
-	if cfg.Stripe.SecretKey != "" {
+	//
+	// The reconciler exists to repair LOST WEBHOOKS, so an adapter with no
+	// webhooks has nothing to reconcile. Under manual no task is registered and
+	// none is enqueued.
+	if cfg.Billing.Provider == config.BillingProviderStripe {
 		stripeClient, err := billing.NewClient(cfg.Stripe.SecretKey)
 		if err != nil {
 			return err
@@ -154,7 +166,7 @@ func run() error {
 			return err
 		}
 	}
-	if cfg.Stripe.SecretKey != "" {
+	if cfg.Billing.Provider == config.BillingProviderStripe {
 		if _, err := scheduler.Register("0 * * * *",
 			asynq.NewTask(billing.TaskTypeReconcile, nil, asynq.Queue("low"))); err != nil {
 			return err

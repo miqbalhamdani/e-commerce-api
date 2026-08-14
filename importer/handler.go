@@ -15,7 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/escape/e-commerce-api/auth"
-	"github.com/escape/e-commerce-api/internal/objstore"
+	"github.com/escape/e-commerce-api/internal/blob"
 	"github.com/escape/e-commerce-api/plan"
 	"github.com/escape/e-commerce-api/web"
 )
@@ -23,7 +23,7 @@ import (
 // Handler is the HTTP layer. It writes no SQL.
 type Handler struct {
 	store   *Store
-	objects *objstore.Store
+	objects blob.Store
 	intents *Intents
 	slots   *Slots
 	client  *asynq.Client
@@ -32,7 +32,7 @@ type Handler struct {
 }
 
 // NewHandler builds the handler.
-func NewHandler(store *Store, objects *objstore.Store, intents *Intents,
+func NewHandler(store *Store, objects blob.Store, intents *Intents,
 	slots *Slots, client *asynq.Client, limiter *web.Limiter) *Handler {
 	return &Handler{
 		store: store, objects: objects, intents: intents, slots: slots,
@@ -119,7 +119,7 @@ func (h *Handler) Presign(w http.ResponseWriter, r *http.Request) {
 	}
 	key := UploadKey(ident.OrgID, token)
 
-	grant, err := h.objects.PresignPost(r.Context(), objstore.PostSpec{
+	grant, err := h.objects.PresignUpload(r.Context(), blob.UploadSpec{
 		Key:         key,
 		ContentType: in.ContentType,
 		MinBytes:    1,
@@ -373,7 +373,7 @@ func (h *Handler) admit(w http.ResponseWriter, r *http.Request, in PreviewInput,
 
 	info, err := h.objects.Head(ctx, in.FileKey)
 	if err != nil {
-		if errors.Is(err, objstore.ErrNotFound) {
+		if errors.Is(err, blob.ErrNotFound) {
 			web.ErrorFrom(w, r, ErrUploadNotFound())
 			return
 		}
@@ -508,7 +508,10 @@ func (h *Handler) ErrorReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	filename := ErrorReportFilename(row.SourceFilename)
-	url, err := h.objects.SignedGetURL(r.Context(), *row.ErrorReportKey, ErrorReportTTL, filename)
+	// The forced text/csv is what stops a browser rendering the report inline
+	// under the storage origin; it used to be hardcoded inside the signer.
+	url, err := h.objects.SignedGetURL(r.Context(), *row.ErrorReportKey, ErrorReportTTL,
+		blob.DownloadOptions{Filename: filename, ContentType: "text/csv; charset=utf-8"})
 	if err != nil {
 		web.ErrorFrom(w, r, err)
 		return
@@ -571,9 +574,9 @@ type scanResult struct {
 func (h *Handler) scan(ctx context.Context, key string, mapping ColumnMapping,
 	sampleRows int, opts Options) (scanResult, error) {
 
-	body, err := h.objects.GetStream(ctx, key)
+	body, err := h.objects.Get(ctx, key)
 	if err != nil {
-		if errors.Is(err, objstore.ErrNotFound) {
+		if errors.Is(err, blob.ErrNotFound) {
 			return scanResult{}, ErrUploadNotFound()
 		}
 		return scanResult{}, err

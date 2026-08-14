@@ -13,7 +13,7 @@ import (
 
 // The read path, and the whole memory argument (IMP-T05):
 //
-//	objstore.GetStream(key)      streamed from S3, never buffered
+//	blob.Store.Get(key)          streamed from object storage, never buffered
 //	  bufio.Reader(64 KiB)       one fixed buffer for the whole job
 //	    BOM strip + delimiter     first 4 KiB only, via Peek so nothing is consumed
 //	      csv.Reader              ReuseRecord = true

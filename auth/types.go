@@ -5,6 +5,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/escape/e-commerce-api/feature"
 	"github.com/escape/e-commerce-api/web"
 )
 
@@ -39,7 +40,23 @@ type SubscriptionDTO struct {
 	Status           string     `json:"status"`
 	CurrentPeriodEnd *time.Time `json:"current_period_end"`
 	GraceEndsAt      *time.Time `json:"grace_ends_at"`
+	// Purchasable is TRUE when the configured billing adapter can actually sell
+	// something. It rides on the session for exactly the reason GraceEndsAt
+	// does: the shared 402 upgrade modal renders for every role on every page,
+	// while /billing is admin-only, so a viewer must never have to call
+	// /billing to find out whether a purchase path exists.
+	//
+	// It is a property of the DEPLOYMENT, not of the row — deployment-wide,
+	// boolean, no tenant information. It is deliberately NOT added to the 402
+	// `details` object; that wire format is unchanged.
+	Purchasable bool `json:"purchasable"`
 }
+
+// Purchasable mirrors billing.Purchasable(provider.Capabilities()) and is set
+// once from the constructed provider by server.New, so the session and
+// GET /billing can never disagree. Default false: a deployment that has not
+// wired it sells nothing, which is the safe answer.
+var Purchasable bool
 
 // PastDueGrace is how long a past_due organization keeps write access. It
 // mirrors web.TenantConfig.PastDueGrace and is set once from configuration by
@@ -61,6 +78,35 @@ type MeResponse struct {
 	Role          web.Role        `json:"role"`
 	Subscription  SubscriptionDTO `json:"subscription"`
 	Organizations []OrgSummary    `json:"organizations"`
+	// Features is the resolved module map: every catalogue key present,
+	// BOOLEANS ONLY. The type is feature.Set (map[feature.Key]bool), which is
+	// what makes "no usage, no default, no is_default, no can_disable, no
+	// disable_blocked_reason" a property of the type rather than of review
+	// discipline (FEAT-T13). Do NOT replace it with a richer DTO.
+	Features feature.Set `json:"features"`
+	// Impersonation is non-null ONLY while a platform admin is acting inside
+	// this organization, so the tenant shell can render the support banner
+	// (PRD SU-43). It is populated by Handler.Me from
+	// web.ImpersonationFrom(r.Context()); an ordinary session leaves it nil.
+	Impersonation *ImpersonationState `json:"impersonation"`
+}
+
+// ImpersonationState is the `impersonation` object on GET /auth/me. It restates
+// what the X-Impersonation-Session header already carries, in the payload the
+// shell already fetches, because a banner that depends on reading a response
+// header is a banner that will eventually not render.
+type ImpersonationState struct {
+	ID           uuid.UUID `json:"id"`
+	Organization OrgRef    `json:"organization"`
+	Writable     bool      `json:"writable"`
+	StartedAt    time.Time `json:"started_at"`
+	ExpiresAt    time.Time `json:"expires_at"`
+}
+
+// OrgRef is the {id, name} pair inside ImpersonationState.
+type OrgRef struct {
+	ID   uuid.UUID `json:"id"`
+	Name string    `json:"name"`
 }
 
 // SignupInput is the POST /auth/signup body.

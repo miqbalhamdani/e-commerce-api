@@ -22,11 +22,28 @@ const (
 	CodeUnauthenticated ErrorCode = "UNAUTHENTICATED"
 	CodePlanLimit       ErrorCode = "PLAN_LIMIT_REACHED"
 	CodeForbidden       ErrorCode = "FORBIDDEN"
-	CodeNotFound        ErrorCode = "NOT_FOUND"
-	CodeConflict        ErrorCode = "CONFLICT"
-	CodeRateLimited     ErrorCode = "RATE_LIMITED"
-	CodeUnavailable     ErrorCode = "UNAVAILABLE"
-	CodeInternal        ErrorCode = "INTERNAL"
+	// CodeFeatureDisabled is a 403 with details {feature} or {feature, field}.
+	// It is NOT a 404 (masking would hide misconfiguration during support work,
+	// and module existence is public) and NOT a 402 (it must never reach the
+	// client's plan-limit/upgrade path — FEAT-T12). See web/feature.go.
+	CodeFeatureDisabled ErrorCode = "FEATURE_DISABLED"
+	// The three 403s the platform layer adds. All three are FORBIDDEN-class but
+	// carry their own code so a client can branch without parsing a message.
+	//
+	// ORG_SUSPENDED and IMPERSONATION_READ_ONLY are raised by db at the
+	// TRANSACTION level (SET TRANSACTION READ ONLY -> SQLSTATE 25006), and by
+	// web.Tenant up front for non-safe methods so the common case gets a clean
+	// early 403. The database guard is the thing that catches the case nobody
+	// thought of.
+	CodeOrgSuspended           ErrorCode = "ORG_SUSPENDED"
+	CodeImpersonationReadOnly  ErrorCode = "IMPERSONATION_READ_ONLY"
+	CodeImpersonationForbidden ErrorCode = "IMPERSONATION_FORBIDDEN"
+	CodeFeatureInUse           ErrorCode = "FEATURE_IN_USE"
+	CodeNotFound               ErrorCode = "NOT_FOUND"
+	CodeConflict               ErrorCode = "CONFLICT"
+	CodeRateLimited            ErrorCode = "RATE_LIMITED"
+	CodeUnavailable            ErrorCode = "UNAVAILABLE"
+	CodeInternal               ErrorCode = "INTERNAL"
 )
 
 // FieldIssue is one entry in a VALIDATION_ERROR details array.
@@ -114,6 +131,57 @@ func ForbiddenWith(msg string, details any) *APIError {
 	return e
 }
 
+// OrgSuspended builds the 403 a suspended organization gets on every mutation.
+// Reads keep working: suspension blocks writes, it does not lock a customer out
+// of their own data.
+func OrgSuspended() *APIError {
+	return &APIError{
+		Status:  http.StatusForbidden,
+		Code:    CodeOrgSuspended,
+		Message: "This organization is suspended. Contact support.",
+		Details: map[string]any{"issue": "org_suspended"},
+	}
+}
+
+// ImpersonationReadOnly builds the 403 a write gets inside a support session
+// that has not been escalated. Escalation is a separate, Owner-only, separately
+// audited act.
+func ImpersonationReadOnly(impID string) *APIError {
+	details := map[string]any{"issue": "impersonation_read_only"}
+	if impID != "" {
+		details["impersonation_id"] = impID
+	}
+	return &APIError{
+		Status:  http.StatusForbidden,
+		Code:    CodeImpersonationReadOnly,
+		Message: "This support session is read-only.",
+		Details: details,
+	}
+}
+
+// ImpersonationForbidden builds the 403 for the governance deny-list: the levers
+// by which a support session could lock the real owner out of their own account.
+// It applies to EVERY impersonated session regardless of role or writability.
+func ImpersonationForbidden() *APIError {
+	return &APIError{
+		Status:  http.StatusForbidden,
+		Code:    CodeImpersonationForbidden,
+		Message: "This action is not available during a support session.",
+		Details: map[string]any{"issue": "impersonation_forbidden"},
+	}
+}
+
+// FeatureInUse builds the 409 the platform console renders when disabling a
+// module that is still in use. There is no force flag anywhere.
+func FeatureInUse(msg, key string, count int) *APIError {
+	return &APIError{
+		Status:  http.StatusConflict,
+		Code:    CodeFeatureInUse,
+		Message: msg,
+		Details: map[string]any{"feature": key, "product_count": count},
+	}
+}
+
 // NotFound builds a 404. resource is used only to shape the message.
 func NotFound(resource string) *APIError {
 	if resource == "" {
@@ -194,6 +262,10 @@ func toAPIError(err error) *APIError {
 	switch {
 	case errors.Is(err, db.ErrNoTenant):
 		return Unauthenticated("No organization context.")
+	case errors.Is(err, db.ErrOrgSuspended):
+		return OrgSuspended()
+	case errors.Is(err, db.ErrImpersonationReadOnly):
+		return ImpersonationReadOnly("")
 	case db.IsNoRows(err):
 		return NotFound("Resource")
 	case db.IsUniqueViolation(err, ""):

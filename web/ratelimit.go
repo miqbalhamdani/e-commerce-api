@@ -65,7 +65,13 @@ func RateLimitUser(l *Limiter, limit int) func(http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
+			// An impersonated request has no tenant user id, so every admin in
+			// the world would otherwise share the uuid.Nil bucket. Key on the
+			// impersonation instead — it is still one bucket per acting human.
 			key := "rl:u:" + ident.UserID.String()
+			if imp, impersonating := ImpersonationFrom(r.Context()); impersonating {
+				key = "rl:pa:" + imp.AdminID.String()
+			}
 			allowed, retryAfter, err := l.Allow(r.Context(), key, limit, time.Minute)
 			if err != nil {
 				slog.WarnContext(r.Context(), "ratelimit: redis unavailable, failing open",

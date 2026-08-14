@@ -15,6 +15,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/escape/e-commerce-api/db"
+	"github.com/escape/e-commerce-api/feature"
 	"github.com/escape/e-commerce-api/plan"
 	"github.com/escape/e-commerce-api/web"
 )
@@ -885,7 +886,14 @@ func (s *Store) Me(ctx context.Context, userID, orgID uuid.UUID) (*MeResponse, e
 			EmailVerified: u.EmailVerifiedAt != nil, AvatarURL: u.AvatarURL,
 		},
 		Organizations: orgs,
-		Subscription:  SubscriptionDTO{Plan: string(plan.CodeFree), Status: "active"},
+		Subscription: SubscriptionDTO{
+			Plan: string(plan.CodeFree), Status: "active", Purchasable: Purchasable,
+		},
+		// An OAuth user who has not completed onboarding (orgID == uuid.Nil)
+		// still gets the full map, at the shipped defaults. Never null, never
+		// {} — the client types the field as required and its nav filter fails
+		// closed, so a missing map would hide the whole menu.
+		Features: feature.Defaults(),
 	}
 	if orgID == uuid.Nil {
 		return out, nil
@@ -896,6 +904,7 @@ func (s *Store) Me(ctx context.Context, userID, orgID uuid.UUID) (*MeResponse, e
 		sub          SubscriptionDTO
 		pastDueSince *time.Time
 		role         string
+		flags        []byte
 	}
 	data, err := db.WithTenantTxAs(ctx, s.pool, orgID, userID, func(tx pgx.Tx) (orgData, error) {
 		var d orgData
@@ -903,12 +912,14 @@ func (s *Store) Me(ctx context.Context, userID, orgID uuid.UUID) (*MeResponse, e
 			select o.id, o.name, o.slug::text, o.logo_url,
 			       coalesce(s.plan::text, 'free'), coalesce(s.status::text, 'active'),
 			       s.current_period_end, s.past_due_since,
-			       resolve_membership($2::uuid, $1::uuid)::text
+			       resolve_membership($2::uuid, $1::uuid)::text,
+			       `+feature.ResolveColumn+`
 			  from organizations o
 			  left join subscriptions s on s.organization_id = o.id
 			 where o.id = $1::uuid`, orgID, userID).
 			Scan(&d.org.ID, &d.org.Name, &d.org.Slug, &d.org.LogoURL,
-				&d.sub.Plan, &d.sub.Status, &d.sub.CurrentPeriodEnd, &d.pastDueSince, &d.role)
+				&d.sub.Plan, &d.sub.Status, &d.sub.CurrentPeriodEnd, &d.pastDueSince,
+				&d.role, &d.flags)
 		return d, err
 	})
 	if err != nil {
@@ -919,6 +930,7 @@ func (s *Store) Me(ctx context.Context, userID, orgID uuid.UUID) (*MeResponse, e
 	}
 	out.Organization = &data.org
 	out.Subscription = data.sub
+	out.Subscription.Purchasable = Purchasable
 	if data.sub.Status == "past_due" && data.pastDueSince != nil {
 		grace := PastDueGrace
 		if grace <= 0 {
@@ -928,6 +940,11 @@ func (s *Store) Me(ctx context.Context, userID, orgID uuid.UUID) (*MeResponse, e
 		out.Subscription.GraceEndsAt = &endsAt
 	}
 	out.Role = web.Role(data.role)
+	overrides, err := feature.DecodeOverrides(data.flags)
+	if err != nil {
+		return nil, err
+	}
+	out.Features = feature.Overlay(overrides)
 	return out, nil
 }
 
@@ -1057,4 +1074,76 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n]
+}
+
+// MeImpersonated builds the session payload for a request travelling the
+// IMPERSONATION path: a platform admin acting inside one organization through
+// the ordinary tenant routes.
+//
+// There is no users row and no memberships row for a platform admin — putting
+// one there would make the two identity stores meet — so the ordinary Me would
+// 401 on its user lookup and the tenant shell could not render at all.
+//
+// What it returns is deliberately narrow: the ONE organization the impersonation
+// row names, the admin's email as the user identity, and web.RoleAdmin from the
+// impersonation grant. The MeResponse SHAPE is unchanged; the truthful signal
+// that this is a support session is the X-Impersonation-Session header that
+// web.AuthenticateWith sets on every response, plus the tenant's own
+// activity_logs attribution.
+func (s *Store) MeImpersonated(ctx context.Context, orgID uuid.UUID, adminEmail string) (*MeResponse, error) {
+	out := &MeResponse{
+		User: UserDTO{
+			Email: adminEmail, FullName: adminEmail, EmailVerified: true,
+		},
+		Organizations: []OrgSummary{},
+		Subscription: SubscriptionDTO{
+			Plan: string(plan.CodeFree), Status: "active", Purchasable: Purchasable,
+		},
+		Features: feature.Defaults(),
+		Role:     web.RoleAdmin,
+	}
+
+	type orgData struct {
+		org          OrgDTO
+		sub          SubscriptionDTO
+		pastDueSince *time.Time
+		flags        []byte
+	}
+	data, err := db.WithTenantTxAs(ctx, s.pool, orgID, uuid.Nil, func(tx pgx.Tx) (orgData, error) {
+		var d orgData
+		err := tx.QueryRow(ctx, `
+			select o.id, o.name, o.slug::text, o.logo_url,
+			       coalesce(s.plan::text, 'free'), coalesce(s.status::text, 'active'),
+			       s.current_period_end, s.past_due_since,
+			       `+feature.ResolveColumn+`
+			  from organizations o
+			  left join subscriptions s on s.organization_id = o.id
+			 where o.id = $1::uuid`, orgID).
+			Scan(&d.org.ID, &d.org.Name, &d.org.Slug, &d.org.LogoURL,
+				&d.sub.Plan, &d.sub.Status, &d.sub.CurrentPeriodEnd, &d.pastDueSince, &d.flags)
+		return d, err
+	})
+	if err != nil {
+		if db.IsNoRows(err) {
+			return out, nil
+		}
+		return nil, err
+	}
+	out.Organization = &data.org
+	out.Subscription = data.sub
+	out.Subscription.Purchasable = Purchasable
+	if data.sub.Status == "past_due" && data.pastDueSince != nil {
+		grace := PastDueGrace
+		if grace <= 0 {
+			grace = 7 * 24 * time.Hour
+		}
+		endsAt := data.pastDueSince.Add(grace)
+		out.Subscription.GraceEndsAt = &endsAt
+	}
+	overrides, err := feature.DecodeOverrides(data.flags)
+	if err != nil {
+		return nil, err
+	}
+	out.Features = feature.Overlay(overrides)
+	return out, nil
 }

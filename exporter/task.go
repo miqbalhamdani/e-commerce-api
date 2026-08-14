@@ -15,7 +15,7 @@ import (
 
 	"github.com/escape/e-commerce-api/auth"
 	"github.com/escape/e-commerce-api/importer"
-	"github.com/escape/e-commerce-api/internal/objstore"
+	"github.com/escape/e-commerce-api/internal/blob"
 	"github.com/escape/e-commerce-api/product"
 )
 
@@ -52,7 +52,7 @@ func NewGenerateTask(p GeneratePayload) (*asynq.Task, error) {
 type Deps struct {
 	Pool    *pgxpool.Pool
 	Store   *Store
-	Objects *objstore.Store
+	Objects blob.Store
 	Client  *asynq.Client
 	Slots   *importer.Slots
 	// Concurrency caps simultaneous exports. Each holds one page of rows plus
@@ -151,7 +151,7 @@ func (w *Worker) run(ctx context.Context, p GeneratePayload, item WorkItem) erro
 	basename := Basename(time.Now())
 	key := Key(p.OrganizationID, item.ID, basename)
 
-	mw, err := w.deps.Objects.NewMultipartWriter(ctx, key, "text/csv; charset=utf-8")
+	mw, err := w.deps.Objects.NewWriter(ctx, key, blob.PutOptions{ContentType: "text/csv; charset=utf-8"})
 	if err != nil {
 		return err
 	}

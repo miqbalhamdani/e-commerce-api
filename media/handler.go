@@ -12,13 +12,14 @@ import (
 	"github.com/hibiken/asynq"
 
 	"github.com/escape/e-commerce-api/auth"
+	"github.com/escape/e-commerce-api/internal/blob"
 	"github.com/escape/e-commerce-api/web"
 )
 
 // Handler is the HTTP layer. It writes no SQL.
 type Handler struct {
 	store   *Store
-	storage *Storage
+	storage blob.Store
 	intents *Intents
 	client  *asynq.Client
 	limiter *web.Limiter
@@ -28,7 +29,7 @@ type Handler struct {
 // NewHandler builds the handler. client may be nil, in which case background
 // work is skipped rather than failing the request: a missing thumbnail is a
 // degraded picture, not a failed upload.
-func NewHandler(store *Store, storage *Storage, intents *Intents,
+func NewHandler(store *Store, storage blob.Store, intents *Intents,
 	client *asynq.Client, limiter *web.Limiter) *Handler {
 	return &Handler{
 		store: store, storage: storage, intents: intents,
@@ -109,7 +110,15 @@ func (h *Handler) Presign(w http.ResponseWriter, r *http.Request) {
 	}
 	key := PendingKey(ident.OrgID, token)
 
-	post, err := h.storage.PresignPost(key, in.ContentType, h.now())
+	// h.now() is the SERVER clock. UploadSpec.Now must never be reachable from
+	// request input: a client-controlled signing time extends the grant window.
+	post, err := h.storage.PresignUpload(r.Context(), blob.UploadSpec{
+		Key:         key,
+		ContentType: in.ContentType,
+		MinBytes:    1,
+		MaxBytes:    MaxImageBytes,
+		Now:         h.now(),
+	})
 	if err != nil {
 		web.ErrorFrom(w, r, err)
 		return
@@ -186,23 +195,23 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 3. Re-verify size at the source; do not trust that the policy held.
-	size, _, err := h.storage.Head(ctx, in.StorageKey)
+	info, err := h.storage.Head(ctx, in.StorageKey)
 	if err != nil {
-		if errors.Is(err, ErrNotFound) {
+		if errors.Is(err, blob.ErrNotFound) {
 			web.ErrorFrom(w, r, errUploadNotFound())
 			return
 		}
 		web.ErrorFrom(w, r, err)
 		return
 	}
-	if size > MaxImageBytes {
+	if info.Size > MaxImageBytes {
 		h.discard(ctx, in.StorageKey)
-		web.ErrorFrom(w, r, errFileTooLarge(size))
+		web.ErrorFrom(w, r, errFileTooLarge(info.Size))
 		return
 	}
 
 	// 4. Sniff the actual bytes. This is MED-T02.
-	head, err := h.storage.GetRange(ctx, in.StorageKey, SniffHeadBytes)
+	head, err := h.storage.GetRange(ctx, in.StorageKey, 0, SniffHeadBytes-1)
 	if err != nil {
 		web.ErrorFrom(w, r, err)
 		return
@@ -235,7 +244,7 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dst := ImageKey(ident.OrgID, token, detected.Ext)
-	if err := h.storage.Promote(ctx, in.StorageKey, dst, detected.MIME); err != nil {
+	if err := h.storage.Copy(ctx, in.StorageKey, dst, blob.CopyOptions{ContentType: detected.MIME}); err != nil {
 		web.ErrorFrom(w, r, err)
 		return
 	}

@@ -11,7 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/escape/e-commerce-api/auth"
-	"github.com/escape/e-commerce-api/internal/objstore"
+	"github.com/escape/e-commerce-api/internal/blob"
 )
 
 // The error report (IMP-T02): row number, field and reason, one line per
@@ -39,11 +39,11 @@ var ReportHeader = []string{"row_number", "column", "field", "value", "issue", "
 // report contains the customer's own product names, and it will be opened in a
 // spreadsheet on someone's laptop. UTF-8 with a BOM and CRLF endings, because
 // that is what Excel needs to read it correctly.
-func MaterializeErrorReport(ctx context.Context, pool *pgxpool.Pool, store *objstore.Store,
+func MaterializeErrorReport(ctx context.Context, pool *pgxpool.Pool, store blob.Store,
 	ref auth.TenantRef, jobID uuid.UUID) (string, error) {
 
 	key := ErrorReportKey(ref.OrganizationID, jobID)
-	w, err := store.NewMultipartWriter(ctx, key, "text/csv; charset=utf-8")
+	w, err := store.NewWriter(ctx, key, blob.PutOptions{ContentType: "text/csv; charset=utf-8"})
 	if err != nil {
 		return "", err
 	}

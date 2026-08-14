@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -12,18 +13,21 @@ import (
 	"time"
 
 	"github.com/hibiken/asynq"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/escape/e-commerce-api/auth"
 	"github.com/escape/e-commerce-api/billing"
 	"github.com/escape/e-commerce-api/db"
 	"github.com/escape/e-commerce-api/exporter"
+	"github.com/escape/e-commerce-api/feature"
 	"github.com/escape/e-commerce-api/importer"
+	"github.com/escape/e-commerce-api/internal/blob"
 	"github.com/escape/e-commerce-api/internal/config"
-	"github.com/escape/e-commerce-api/internal/objstore"
 	"github.com/escape/e-commerce-api/internal/server"
 	"github.com/escape/e-commerce-api/media"
 	"github.com/escape/e-commerce-api/plan"
+	"github.com/escape/e-commerce-api/platform"
 	"github.com/escape/e-commerce-api/web"
 )
 
@@ -36,7 +40,11 @@ func main() {
 }
 
 func run() error {
-	cfg, err := config.Load()
+	// The API serves every surface, so it requires every block — including the
+	// platform console, which it refuses to boot without.
+	cfg, err := config.Load(config.Requirements{
+		Tenant: true, Storage: true, Billing: true, Platform: true,
+	})
 	if err != nil {
 		return err
 	}
@@ -49,6 +57,23 @@ func run() error {
 		return err
 	}
 	defer pool.Close()
+
+	// The platform console's SECOND pool, connected as app_platform. It is not
+	// optional: config.Load has already refused to boot without
+	// PLATFORM_DATABASE_URL, so reaching here means the URL is present.
+	platformPool, err := db.Open(ctx, db.Config{URL: cfg.Platform.DatabaseURL})
+	if err != nil {
+		return err
+	}
+	defer platformPool.Close()
+
+	// Refuse to start when migration 0008 has not been applied. web.Tenant
+	// resolves the module flag map on EVERY authenticated request, so an absent
+	// organization_features table is a total outage rather than one broken
+	// feature — and there is no runtime migrator to catch it later.
+	if err := feature.EnsureSchema(ctx, pool); err != nil {
+		return err
+	}
 
 	redisOpt, err := redis.ParseURL(cfg.RedisURL)
 	if err != nil {
@@ -84,59 +109,105 @@ func run() error {
 	var exportHandler *exporter.Handler
 	var cdnHost string
 	if cfg.Storage.Bucket != "" {
-		storage, err := media.NewStorage(media.StorageConfig(cfg.Storage))
+		// ONE store for media, imports and exports. Each feature keeps its own
+		// key derivation, size cap and TTL — that is caller policy — but there
+		// is a single client and a single driver.
+		//
+		// OpenValidated, not Open: a driver that cannot pin one EXACT key in
+		// its upload policy, or cannot copy server-side, refuses to boot here
+		// rather than degrading silently. A `starts-with` prefix grant would let
+		// one leaked upload grant overwrite every image in the organization.
+		store, err := blob.OpenValidated(blob.Config(cfg.Storage))
 		if err != nil {
 			return err
 		}
-		mediaHandler = media.NewHandler(media.NewStore(pool), storage,
+		mediaHandler = media.NewHandler(media.NewStore(pool), store,
 			media.NewIntents(rdb), asynqClient, web.NewLimiter(rdb))
-		cdnHost = storage.CDNHost()
+		cdnHost = store.CDNHost()
 
-		// CSV gets its own object-storage client and its own presign path. Six
-		// of media's seven policy knobs differ and its pending/->promote step
-		// does not apply, so only the generic S3 mechanics are shared, through
-		// internal/objstore.
-		objects, err := objstore.New(objstore.Config{
-			Bucket: cfg.Storage.Bucket, Region: cfg.Storage.Region,
-			Endpoint: cfg.Storage.Endpoint, AccessKey: cfg.Storage.AccessKey,
-			SecretKey: cfg.Storage.SecretKey, PathStyle: cfg.Storage.PathStyle,
-			SSE: cfg.Storage.SSE,
-		})
-		if err != nil {
-			return err
-		}
 		slots := importer.NewSlots(rdb)
 		limiter := web.NewLimiter(rdb)
-		importHandler = importer.NewHandler(importer.NewStore(pool), objects,
+		importHandler = importer.NewHandler(importer.NewStore(pool), store,
 			importer.NewIntents(rdb), slots, asynqClient, limiter)
-		exportHandler = exporter.NewHandler(exporter.NewStore(pool), objects,
+		exportHandler = exporter.NewHandler(exporter.NewStore(pool), store,
 			slots, asynqClient, limiter)
 	}
 
-	// Billing is optional in the same way: an empty STRIPE_SECRET_KEY leaves
-	// the routes — including the public webhook — unmounted. The price map is
-	// validated HERE, at startup, so a missing price id is a failed deploy
-	// rather than a failed checkout at 2am.
-	var billingHandler *billing.Handler
-	if cfg.Stripe.SecretKey != "" {
-		client, err := billing.NewClient(cfg.Stripe.SecretKey)
+	// Billing always mounts SOMETHING: GET /billing is the endpoint that tells the
+	// client this deployment does not sell, so it can never be the thing that is
+	// missing. Which of the other routes exist is decided by the adapter's Caps,
+	// inside Mount/MountPublic, in one place.
+	//
+	// NewPriceMap fails CLOSED by design — it errors when any non-free plan lacks a
+	// price id — so it is called only on the stripe branch. EmptyPriceMap keeps a
+	// free deployment booting, and keeps Store.project's *PriceMap dereference safe.
+	var billingClient billing.Client
+	billingPrices := billing.EmptyPriceMap()
+	if cfg.Billing.Provider == config.BillingProviderStripe {
+		c, err := billing.NewClient(cfg.Stripe.SecretKey)
 		if err != nil {
 			return err
 		}
-		prices, err := billing.NewPriceMap(map[plan.Code]string{
+		billingClient = c
+		p, err := billing.NewPriceMap(map[plan.Code]string{
 			plan.CodeStarter: cfg.Stripe.PriceStarter,
 			plan.CodePro:     cfg.Stripe.PricePro,
 		})
 		if err != nil {
 			return err
 		}
-		billingHandler = billing.NewHandler(
-			billing.NewStore(pool, prices, cfg.PastDueGrace), client, prices,
-			billing.Config{
-				AppBaseURL:     cfg.AppBaseURL,
-				WebhookSecrets: cfg.Stripe.WebhookSecrets,
-				OrgRateLimit:   cfg.Stripe.OrgRateLimit,
-			}, web.NewLimiter(rdb))
+		billingPrices = p
+	}
+	billingStore := billing.NewStore(pool, billingPrices, cfg.PastDueGrace)
+	billingProvider, err := billing.NewProvider(billing.ProviderConfig{
+		Name:           cfg.Billing.Provider,
+		AppBaseURL:     cfg.AppBaseURL,
+		WebhookSecrets: cfg.Stripe.WebhookSecrets,
+		Prices:         billingPrices,
+	}, billingStore, billingClient)
+	if err != nil {
+		return err
+	}
+	billingHandler := billing.NewHandler(billingStore, billingClient, billingPrices,
+		billingProvider, billing.Config{
+			AppBaseURL:     cfg.AppBaseURL,
+			WebhookSecrets: cfg.Stripe.WebhookSecrets,
+			OrgRateLimit:   cfg.Stripe.OrgRateLimit,
+		}, web.NewLimiter(rdb))
+
+	platformHandler, err := platform.NewHandler(platform.Deps{
+		Platform: platformPool,
+		Tenant:   pool, // the SAME app_rw pool tenant routes use
+		Redis:    rdb,
+		Limiter:  web.NewLimiter(rdb),
+		Billing:  billingProvider,
+		Config: platform.Config{
+			JWTSecret:    cfg.Platform.JWTSecret,
+			JWTKID:       cfg.Platform.JWTKeyID,
+			TOTPKey:      cfg.Platform.TOTPKey,
+			TOTPIssuer:   cfg.Platform.TOTPIssuer,
+			SessionTTL:   cfg.Platform.SessionTTL,
+			IdleTTL:      cfg.Platform.IdleTTL,
+			EnrolmentTTL: cfg.Platform.EnrolmentTTL,
+			RateLimit:    cfg.Platform.RateLimit,
+			Insecure:     cfg.InsecureCookies,
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	// Mis-wiring the platform pool to app_rw (or worse) is the single change
+	// that would dissolve the whole isolation argument, and it produces NO
+	// visible symptom at request time — every query would simply keep working.
+	// So the role is checked rather than assumed, before a single request is
+	// served. (PLATFORM_JWT_SECRET != JWT_SECRET is already enforced inside
+	// config.Load, so it needs nothing here.)
+	if err := assertRole(ctx, pool, "app_rw"); err != nil {
+		return err
+	}
+	if err := assertRole(ctx, platformPool, "app_platform"); err != nil {
+		return err
 	}
 
 	srv := &http.Server{
@@ -146,6 +217,7 @@ func run() error {
 			Media: mediaHandler, MediaCDNHost: cdnHost,
 			Importer: importHandler, Exporter: exportHandler,
 			Billing: billingHandler, InviteMailer: mailer,
+			PlatformPool: platformPool, Platform: platformHandler,
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
@@ -171,4 +243,18 @@ func run() error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	return srv.Shutdown(shutdownCtx)
+}
+
+// assertRole refuses to boot against a pool connected as the wrong role. A
+// mis-wired pool is the one bug that silently removes the whole isolation
+// argument, so it is checked rather than assumed. Mirrors cmd/platformctl.
+func assertRole(ctx context.Context, pool *pgxpool.Pool, want string) error {
+	var got string
+	if err := pool.QueryRow(ctx, `select current_user`).Scan(&got); err != nil {
+		return err
+	}
+	if got != want {
+		return fmt.Errorf("connected as %q, want %q", got, want)
+	}
+	return nil
 }

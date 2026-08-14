@@ -16,7 +16,7 @@ import (
 
 	"github.com/escape/e-commerce-api/auth"
 	"github.com/escape/e-commerce-api/importer"
-	"github.com/escape/e-commerce-api/internal/objstore"
+	"github.com/escape/e-commerce-api/internal/blob"
 	"github.com/escape/e-commerce-api/product"
 	"github.com/escape/e-commerce-api/web"
 )
@@ -24,7 +24,7 @@ import (
 // Handler is the HTTP layer. It writes no SQL.
 type Handler struct {
 	store   *Store
-	objects *objstore.Store
+	objects blob.Store
 	slots   *importer.Slots
 	client  *asynq.Client
 	limiter *web.Limiter
@@ -32,7 +32,7 @@ type Handler struct {
 }
 
 // NewHandler builds the handler.
-func NewHandler(store *Store, objects *objstore.Store, slots *importer.Slots,
+func NewHandler(store *Store, objects blob.Store, slots *importer.Slots,
 	client *asynq.Client, limiter *web.Limiter) *Handler {
 	return &Handler{store: store, objects: objects, slots: slots,
 		client: client, limiter: limiter, now: time.Now}
@@ -187,7 +187,8 @@ func (h *Handler) wire(ctx context.Context, row JobRow) Job {
 		return row.Wire(nil, nil, nil)
 	}
 	filename := FilenameOf(*row.FileKey)
-	url, err := h.objects.SignedGetURL(ctx, *row.FileKey, DownloadTTL, filename)
+	url, err := h.objects.SignedGetURL(ctx, *row.FileKey, DownloadTTL,
+		blob.DownloadOptions{Filename: filename, ContentType: "text/csv; charset=utf-8"})
 	if err != nil {
 		slog.WarnContext(ctx, "exporter: sign download url", "job_id", row.ID, "error", err)
 		return row.Wire(nil, nil, &filename)
