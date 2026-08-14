@@ -40,9 +40,8 @@ func newEnv(t *testing.T) *env {
 	seed := testutil.SeedTwoOrgs(t, d)
 	ctx := context.Background()
 
-	// The shared fixture seeds one product per org, and (once the wiring agent
-	// lands the fixture change declared in internal/curation/wiring.md) five
-	// curation rows per org in a deliberately non-sequential order. These tests
+	// The shared fixture seeds one product per org and five curation rows per org
+	// in a deliberately non-sequential order. These tests
 	// assert on exact orders and counts, so start from an empty curation table.
 	if _, err := d.AdminPool.Exec(ctx, `delete from product_curations`); err != nil {
 		t.Fatalf("clear product_curations: %v", err)

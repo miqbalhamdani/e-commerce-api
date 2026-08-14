@@ -126,9 +126,8 @@ func clearSeededLinks(t *testing.T, d *testutil.DB) {
 
 // ISO-T01..T07's shape, applied to this table directly.
 //
-// The shared fixture DOES now seed product_marketplace_links — the wiring in
-// internal/marketplacelink/wiring.md has been applied, so `TenantTables` covers
-// the table and `seedOrg` writes two rows per org. This test nonetheless seeds
+// The shared fixture DOES now seed product_marketplace_links: `TenantTables`
+// covers the table and `seedOrg` writes two rows per org. This test nonetheless seeds
 // its own rows, from an emptied table, because it asserts on the exact url set
 // each tenant can see: it is the direct, per-table restatement of ISO-T01..T07,
 // not a consumer of the shared fixture's contents.

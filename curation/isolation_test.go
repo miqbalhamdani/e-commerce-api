@@ -17,11 +17,10 @@ import (
 // SUPERUSER: a zero result under app_rw only proves RLS if the row it should have
 // seen genuinely exists.
 //
-// The generic ISO-T01..T08 coverage arrives when the wiring agent appends
-// "product_curations" to testutil.TenantTables and seeds the shared fixture (see
-// internal/curation/wiring.md). The cases here are the ones specific to this
-// table, plus a local restatement of the generic probes so this package does not
-// depend on that edit landing to be covered.
+// The generic ISO-T01..T08 coverage comes from "product_curations" being in
+// testutil.TenantTables and seeded in the shared fixture. The cases here are the
+// ones specific to this table, plus a local restatement of the generic probes so
+// this package is covered on its own.
 
 // seedCuration writes a curation row AS SUPERUSER, bypassing RLS.
 func (e *env) seedCuration(t *testing.T, org, product uuid.UUID, position int) {
