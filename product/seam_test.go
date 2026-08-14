@@ -202,7 +202,7 @@ func TestListFiltersNormalizedAndValuesRoundTrip(t *testing.T) {
 // StreamExport must refuse a ListFilters that never went through the parser:
 // accepting one would mean unvalidated input reaching the ORDER BY builder.
 func TestStreamExportRefusesUnparsedFilters(t *testing.T) {
-	_, _, err := StreamExport(nil, nil, ListFilters{Q: "x"}, Cursor{}, 10, nil)
+	_, err := StreamExport(nil, nil, ListFilters{Q: "x"}, Cursor{}, 10, false, nil)
 	if err == nil || !strings.Contains(err.Error(), "not parsed") {
 		t.Fatalf("err = %v, want a refusal", err)
 	}

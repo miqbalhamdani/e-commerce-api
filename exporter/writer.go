@@ -4,6 +4,7 @@ import (
 	"encoding/csv"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,10 +26,63 @@ import (
 // image_urls, created_at and updated_at are READ-ONLY and the importer ignores
 // them. A URL is not an upload — attaching images by URL is a different feature
 // with its own SSRF threat model, and it is deliberately not this one.
-var Columns = []string{
-	"sku", "name", "description", "price", "compare_at_price", "cost",
-	"status", "tags", "category_paths", "image_urls", "created_at", "updated_at",
+// ColumnSet says which optional blocks a job's header carries. Resolved ONCE per
+// job from feature.Resolve inside the worker's first tenant transaction, so it
+// cannot vary mid-file.
+type ColumnSet struct {
+	// Brands appends `brand` after `category_paths`. A WRITABLE round-trip column.
+	Brands bool
+	// Variants appends the nine-column variant block. A tenant with the module off
+	// must not see the module's vocabulary at all (VAR-T20's spirit), and must get
+	// exactly one row per product.
+	Variants bool
 }
+
+// baseColumns is the v2 set, unchanged.
+var baseColumns = []string{
+	"sku", "name", "description", "price", "compare_at_price", "cost",
+	"status", "tags", "category_paths",
+}
+
+// tailColumns close the v2 set. image_urls, created_at and updated_at are
+// READ-ONLY and the importer ignores them.
+var tailColumns = []string{"image_urls", "created_at", "updated_at"}
+
+// variantColumns are appended for a variants-enabled tenant, in this order.
+// option_names and variant_option_values are `|`-joined, matching category_paths
+// and image_urls. variant_is_active is `true`/`false`.
+//
+// NONE OF THESE NINE NAMES MAY EVER BE ADDED TO importer.TargetFields (VAR-T17).
+// importer.TestVariantColumnsAreNotImportable asserts it.
+var variantColumns = []string{
+	"option_names", "variant_option_values", "variant_sku", "variant_price",
+	"variant_compare_at_price", "variant_weight_grams", "variant_image_url",
+	"variant_is_active", "variant_position",
+}
+
+// Columns is the header for one job.
+//
+// DIVERGENCE from the v2 shape: this was a package-level var. It is a function
+// now because the header depends on the tenant's modules, and that is the first
+// place in the product where a response SHAPE depends on a flag rather than only
+// omitting a field (design open question 7, resolved: module invisibility beats a
+// stable header — an always-present, always-empty variant block would advertise a
+// disabled module's vocabulary to every tenant).
+func Columns(cs ColumnSet) []string {
+	out := append([]string(nil), baseColumns...)
+	if cs.Brands {
+		out = append(out, "brand")
+	}
+	out = append(out, tailColumns...)
+	if cs.Variants {
+		out = append(out, variantColumns...)
+	}
+	return out
+}
+
+// VariantColumns returns the nine variant column names, for the importer's
+// negative assertion and for the contract doc.
+func VariantColumns() []string { return append([]string(nil), variantColumns...) }
 
 // utf8BOM is written first. Excel misreads UTF-8 without it; the import scanner
 // strips it, so the round trip stays clean.
@@ -40,21 +94,23 @@ var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
 // someone's laptop, not a program.
 type Writer struct {
 	cw   *csv.Writer
+	cols ColumnSet
 	rec  []string
 	rows int
 }
 
-// NewWriter starts a CSV stream, writing the BOM and the header.
-func NewWriter(w io.Writer) (*Writer, error) {
+// NewWriter starts a CSV stream, writing the BOM and the header for cs.
+func NewWriter(w io.Writer, cs ColumnSet) (*Writer, error) {
 	if _, err := w.Write(utf8BOM); err != nil {
 		return nil, err
 	}
 	cw := csv.NewWriter(w)
 	cw.UseCRLF = true
-	if err := cw.Write(Columns); err != nil {
+	header := Columns(cs)
+	if err := cw.Write(header); err != nil {
 		return nil, err
 	}
-	return &Writer{cw: cw, rec: make([]string, len(Columns))}, nil
+	return &Writer{cw: cw, cols: cs, rec: make([]string, 0, len(header))}, nil
 }
 
 // Write emits one product row.
@@ -68,18 +124,55 @@ func NewWriter(w io.Writer) (*Writer, error) {
 // are exact inverses. Prefixing an apostrophe without the paired strip — which
 // is how most implementations do it — would corrupt data on every round trip.
 func (w *Writer) Write(r product.ExportRow) error {
-	w.rec[0] = importer.EscapeFormula(r.SKU)
-	w.rec[1] = importer.EscapeFormula(r.Name)
-	w.rec[2] = importer.EscapeFormula(deref(r.Description))
-	w.rec[3] = importer.EscapeFormula(r.Price)
-	w.rec[4] = importer.EscapeFormula(deref(r.CompareAtPrice))
-	w.rec[5] = importer.EscapeFormula(deref(r.Cost))
-	w.rec[6] = importer.EscapeFormula(r.Status)
-	w.rec[7] = importer.EscapeFormula(strings.Join(r.Tags, ","))
-	w.rec[8] = importer.EscapeFormula(strings.Join(r.CategoryPaths, "|"))
-	w.rec[9] = importer.EscapeFormula(strings.Join(r.ImageURLs, "|"))
-	w.rec[10] = r.CreatedAt
-	w.rec[11] = r.UpdatedAt
+	w.rec = w.rec[:0]
+	add := func(v string) { w.rec = append(w.rec, importer.EscapeFormula(v)) }
+
+	add(r.SKU)
+	add(r.Name)
+	add(deref(r.Description))
+	add(r.Price)
+	add(deref(r.CompareAtPrice))
+	add(deref(r.Cost))
+	add(r.Status)
+	add(strings.Join(r.Tags, ","))
+	add(strings.Join(r.CategoryPaths, "|"))
+	if w.cols.Brands {
+		add(deref(r.Brand))
+	}
+	add(strings.Join(r.ImageURLs, "|"))
+	// Timestamps are server-generated ISO-8601 and cannot begin with a formula
+	// trigger, so they are the two cells that skip the escape — as in v2.
+	w.rec = append(w.rec, r.CreatedAt, r.UpdatedAt)
+
+	if w.cols.Variants {
+		// EVERY new cell goes through EscapeFormula. Option names and values are
+		// fully attacker-controlled tenant text and the file opens OUTSIDE the
+		// browser sandbox, so no CSP, nosniff or output encoding helps.
+		add(strings.Join(r.OptionNames, "|"))
+		v := r.Variant
+		if v == nil {
+			// A product with no variants emits exactly one row whose variant cells
+			// are empty (VAR-10), so row_count is unchanged for any tenant with
+			// variants off or unused.
+			add("")
+			add("")
+			add("")
+			add("")
+			add("")
+			add("")
+			add("")
+			add("")
+		} else {
+			add(strings.Join(v.OptionValues, "|"))
+			add(deref(v.SKU))
+			add(v.Price)
+			add(deref(v.CompareAtPrice))
+			add(intOrEmpty(v.WeightGrams))
+			add(deref(v.ImageURL))
+			add(strconv.FormatBool(v.IsActive))
+			add(strconv.Itoa(v.Position))
+		}
+	}
 
 	// NUL is not representable in a Postgres text value and is a classic
 	// filter-evasion trick; it can only get here through a path that already
@@ -97,8 +190,23 @@ func (w *Writer) Write(r product.ExportRow) error {
 	return nil
 }
 
-// Rows is how many product rows have been written.
+// Rows is how many CSV DATA LINES have been written, excluding the header.
+//
+// That is what export_jobs.row_count means — before this change and after it. For
+// every tenant with variants off or unused it is unchanged, because a product
+// without variants emits exactly one line. For a tenant using variants it is
+// larger than the product count, and that is the honest number for a file the user
+// is about to download. The PRODUCT count is not lost: the worker accumulates
+// Page.Products across pages and records it as the `product_count` activity diff
+// key.
 func (w *Writer) Rows() int { return w.rows }
+
+func intOrEmpty(n *int) string {
+	if n == nil {
+		return ""
+	}
+	return strconv.Itoa(*n)
+}
 
 // Close flushes the underlying csv.Writer. It does not close the sink.
 func (w *Writer) Close() error {

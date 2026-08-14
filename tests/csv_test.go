@@ -133,13 +133,33 @@ type exportJobBody struct {
 }
 
 // identityMapping maps every importer-owned column onto its own field.
+// csvExportCols is the header this suite's tenants get.
+//
+// Every org here is created by signup, so it carries the SHIPPED DEFAULTS from
+// feature/features.json: brands on, variants off. The export header is
+// module-dependent from v3 on (exporter.Columns is a function, not a var), so the
+// expectation has to name the module set rather than assume one.
+var csvExportCols = exporter.Columns(exporter.ColumnSet{Brands: true})
+
 func identityMapping(headers []string) map[string]any {
 	m := map[string]any{}
 	for _, h := range headers {
 		switch h {
 		case "category_paths", "category_path", "Category":
 			m[h] = importer.FieldCategoryPath
-		case "image_urls", "created_at", "updated_at":
+		case "image_urls", "created_at", "updated_at",
+			// `brand` ships READ-ONLY in this run: the export emits it, and
+			// `brand` is deliberately NOT in importer.TargetFields yet, so it is
+			// ignored on the way back in — exactly as image_urls is. Making it
+			// writable is brands-contract.md §7.3, which is not implemented here;
+			// see variants-contract.md §12.
+			"brand",
+			// The nine variant columns are ignored FOREVER, not pending anything:
+			// VAR-T17/T18 require that a mapping naming one is a 422 and that an
+			// unmapped one is reported as ignored.
+			"option_names", "variant_option_values", "variant_sku", "variant_price",
+			"variant_compare_at_price", "variant_weight_grams", "variant_image_url",
+			"variant_is_active", "variant_position":
 			m[h] = nil
 		default:
 			m[h] = h
@@ -1278,7 +1298,7 @@ func TestCSV_EXP_T01_FilteredExportProducesADownloadableCSV(t *testing.T) {
 	}
 
 	records := parseCSV(t, download(t, *job.DownloadURL))
-	if strings.Join(records[0], ",") != strings.Join(exporter.Columns, ",") {
+	if strings.Join(records[0], ",") != strings.Join(csvExportCols, ",") {
 		t.Fatalf("export header = %v", records[0])
 	}
 	if len(records) != 2 {
@@ -1386,7 +1406,7 @@ func TestCSV_EXP_T02_ExportImportRoundTrip(t *testing.T) {
 
 	// Re-import the SAME bytes with the identity mapping.
 	key := h.uploadCSV(t, "roundtrip.csv", string(raw))
-	imp := h.startImport(t, key, exporter.Columns,
+	imp := h.startImport(t, key, csvExportCols,
 		map[string]any{"update_existing_by_sku": true, "create_missing_categories": false})
 	if err := h.runImport(t, org, user, imp.ID); err != nil {
 		t.Fatalf("import worker: %v", err)
@@ -1454,12 +1474,12 @@ func TestCSV_EXP_T02_ExportImportRoundTrip(t *testing.T) {
 	}
 	for i := range r1 {
 		for c := range r1[i] {
-			if exporter.Columns[c] == "created_at" || exporter.Columns[c] == "updated_at" {
+			if csvExportCols[c] == "created_at" || csvExportCols[c] == "updated_at" {
 				continue
 			}
 			if r1[i][c] != r2[i][c] {
 				t.Fatalf("row %d column %s is not a fixed point: %q -> %q",
-					i, exporter.Columns[c], r1[i][c], r2[i][c])
+					i, csvExportCols[c], r1[i][c], r2[i][c])
 			}
 		}
 	}

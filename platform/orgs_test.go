@@ -384,6 +384,17 @@ func TestFeatureFlagProxy(t *testing.T) {
 	})
 
 	t.Run("there is no force flag", func(t *testing.T) {
+		// The shared fixture now seeds one variant per org, and variants is the
+		// ONE module whose usage counter blocks a disable (FEAT-T05). Clear org
+		// A's variant rows first: this subtest is about ?force=true being IGNORED,
+		// and "ignored" is only observable against a disable that would otherwise
+		// succeed — otherwise both arms are 409 and the assertion proves nothing.
+		// The blocked-disable path has its own coverage in feature/ and in
+		// tests/features_test.go; it is not what this subtest is for.
+		if _, err := h.db.AdminPool.Exec(context.Background(),
+			`delete from product_variants where organization_id = $1`, h.seed.A.ID); err != nil {
+			t.Fatalf("clear seeded variants: %v", err)
+		}
 		for _, body := range []map[string]any{
 			{"enabled": false, "reason": "GA rollback", "force": true},
 			{"enabled": false, "reason": "GA rollback", "override": true},

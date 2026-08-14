@@ -477,8 +477,11 @@ func TestBIL_T02_DowngradeBlockedWhileOverTargetPlan(t *testing.T) {
 	// PRODUCTS alone blocking the downgrade.
 	h.exec(`delete from invitations where organization_id = $1`, orgA)
 
-	// SeedTwoOrgs already inserts one product; top up to 1240 total.
-	h.seedProducts(t, orgA, adminA, 1239, "t02")
+	// SeedTwoOrgs inserts FIVE products per org (one plus the four the featured
+	// fixture needs for its non-sequential order); top up to 1240 total. The
+	// asserted number below is 1240 and stays 1240 — the top-up absorbs the
+	// fixture change rather than the expectation moving.
+	h.seedProducts(t, orgA, adminA, 1235, "t02")
 
 	resp := h.do(http.MethodPost, "/v1/billing/checkout", map[string]string{"plan": "starter"})
 	if resp.Status != http.StatusConflict {

@@ -18,6 +18,11 @@ import (
 
 func ptr(s string) *string { return &s }
 
+// v2Cols is the header a tenant with brands AND variants off gets — the v2 set,
+// byte for byte. The cases below that assert on it are asserting exactly that:
+// nothing about the file changes for a tenant not using the new modules.
+var v2Cols = Columns(ColumnSet{})
+
 type nopCloser struct{ io.Reader }
 
 func (nopCloser) Close() error { return nil }
@@ -25,7 +30,7 @@ func (nopCloser) Close() error { return nil }
 func writeAll(t *testing.T, rows []product.ExportRow) []byte {
 	t.Helper()
 	var buf bytes.Buffer
-	w, err := NewWriter(&buf)
+	w, err := NewWriter(&buf, ColumnSet{})
 	if err != nil {
 		t.Fatalf("NewWriter: %v", err)
 	}
@@ -79,8 +84,8 @@ func TestWriterEmitsBOMHeaderAndCRLF(t *testing.T) {
 	}
 	body := out[3:]
 	firstLine, _, _ := bytes.Cut(body, []byte("\r\n"))
-	if string(firstLine) != strings.Join(Columns, ",") {
-		t.Fatalf("header = %q, want %q", firstLine, strings.Join(Columns, ","))
+	if string(firstLine) != strings.Join(v2Cols, ",") {
+		t.Fatalf("header = %q, want %q", firstLine, strings.Join(v2Cols, ","))
 	}
 	// CRLF, and never a bare LF outside a quoted field.
 	if bytes.Count(body, []byte("\r\n")) < 4 {
@@ -110,17 +115,17 @@ func TestWriterEscapesFormulaLeadsAndImportReversesThem(t *testing.T) {
 				continue
 			}
 			if strings.IndexByte("=+-@\t\r", cell[0]) >= 0 {
-				t.Fatalf("row %d col %s is evaluable: %q", i+2, Columns[j], cell)
+				t.Fatalf("row %d col %s is evaluable: %q", i+2, v2Cols[j], cell)
 			}
 		}
 	}
 
 	// And the import side reverses it exactly.
-	nameCol := indexOf(Columns, "name")
+	nameCol := indexOf(v2Cols, "name")
 	if got := importer.StripFormulaGuard(records[2][nameCol]); got != rows[1].Name {
 		t.Fatalf("name round trip: %q -> %q -> %q", rows[1].Name, records[2][nameCol], got)
 	}
-	catCol := indexOf(Columns, "category_paths")
+	catCol := indexOf(v2Cols, "category_paths")
 	if got := importer.StripFormulaGuard(records[2][catCol]); got != rows[1].CategoryPaths[0] {
 		t.Fatalf("category round trip: %q -> %q", rows[1].CategoryPaths[0], got)
 	}
@@ -141,13 +146,13 @@ func TestExportImportRoundTripIsByteIdentical(t *testing.T) {
 	}
 	defer sc.Close()
 
-	if strings.Join(sc.Header(), ",") != strings.Join(Columns, ",") {
+	if strings.Join(sc.Header(), ",") != strings.Join(v2Cols, ",") {
 		t.Fatalf("header round trip: %v", sc.Header())
 	}
 
 	// The identity mapping: every importer-owned column onto its own field.
 	m := importer.ColumnMapping{}
-	for _, c := range Columns {
+	for _, c := range v2Cols {
 		field := c
 		switch c {
 		case "category_paths":
@@ -212,7 +217,7 @@ func TestExportImportRoundTripIsByteIdentical(t *testing.T) {
 
 func TestWriterCountsRowsAndStripsNUL(t *testing.T) {
 	var buf bytes.Buffer
-	w, err := NewWriter(&buf)
+	w, err := NewWriter(&buf, ColumnSet{})
 	if err != nil {
 		t.Fatalf("NewWriter: %v", err)
 	}
@@ -234,7 +239,7 @@ func TestWriterCountsRowsAndStripsNUL(t *testing.T) {
 func TestWriterEmitsHeaderOnlyForAnEmptySet(t *testing.T) {
 	out := writeAll(t, nil)
 	lines := strings.Split(strings.TrimRight(string(out[3:]), "\r\n"), "\r\n")
-	if len(lines) != 1 || lines[0] != strings.Join(Columns, ",") {
+	if len(lines) != 1 || lines[0] != strings.Join(v2Cols, ",") {
 		t.Fatalf("empty export = %q", out)
 	}
 }

@@ -12,7 +12,9 @@ import (
 
 	"github.com/escape/e-commerce-api/auth"
 	"github.com/escape/e-commerce-api/billing"
+	"github.com/escape/e-commerce-api/brand"
 	"github.com/escape/e-commerce-api/category"
+	"github.com/escape/e-commerce-api/curation"
 	"github.com/escape/e-commerce-api/dashboard"
 	"github.com/escape/e-commerce-api/db"
 	"github.com/escape/e-commerce-api/exporter"
@@ -223,6 +225,25 @@ func New(d Deps) http.Handler {
 			if d.Media != nil {
 				d.Media.Mount(r)
 			}
+
+			// Wave 3 run 2 — brands and featured curation. Both are mounted
+			// UNCONDITIONALLY: neither has an unconfigured dependency (no bucket,
+			// no Stripe key), so the "absent rather than failing at request time"
+			// rule that gates Media/Importer/Exporter does not apply. Each is
+			// gated per TENANT by web.RequireFeature inside its own Mount —
+			// feature.Brands and feature.Featured — never by the router.
+			//
+			// Both install their own ReadOnlyGuard -> RequireFeature ->
+			// RequireRole chain at route level, deliberately, so that READS also
+			// pass through the feature gate (BRA-T10, CUR-T09). Do not wrap
+			// either call in a group that adds ReadOnlyGuard or RequireRole.
+			//
+			// Variants needs no line here: both variant routes live inside
+			// product.Handler.Mount above. Marketplace links need no line at all
+			// — they are a replace-set field on the product payload and
+			// tests/no_outbound_fetch_test.go fails if a route ever appears.
+			brand.NewHandler(brand.NewStore(d.Pool)).Mount(r)
+			curation.NewHandler(curation.NewStore(d.Pool)).Mount(r)
 
 			// Wave 3. dashboard.New also registers d.Redis as the process-wide
 			// client behind dashboard.InvalidateCounts, which the products and

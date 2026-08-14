@@ -48,8 +48,18 @@ const (
 	// away from, and re-minting it costs them a round trip through the UI.
 	DownloadTTL = time.Hour
 
-	// PageSize is one keyset page of the product stream.
+	// PageSize is PRODUCTS per page, not CSV rows.
 	PageSize = 1000
+
+	// PageSizeWithVariants is the same page for a variants-enabled tenant.
+	//
+	// The fan-out multiplies the materialised set by up to 100: one page at
+	// PageSize could hold 1000 products x 100 variants = 100 000 ExportVariant
+	// structs, against a documented per-page budget of "one page of rows plus one
+	// 5 MiB multipart part, about 6 MiB". 200 puts the worst case back inside that
+	// budget at <=20 000 variant structs. Selected from the same feature.Resolve
+	// result that picked the header.
+	PageSizeWithVariants = 200
 
 	// RateLimitPerMin bounds export creation per organization.
 	RateLimitPerMin = 10

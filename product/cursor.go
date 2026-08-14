@@ -116,6 +116,15 @@ func filterKey(org uuid.UUID, q ListQuery) string {
 		write("")
 	}
 	write(deref(q.Status), derefStr(q.PriceMin), derefStr(q.PriceMax))
+	// Every filter that narrows the set must be in the key, or two different
+	// filters share one cursor set and page 2 of ?brand_id=X resumes from the
+	// boundary of the unfiltered list.
+	if q.BrandID != nil {
+		write(q.BrandID.String())
+	} else {
+		write("")
+	}
+	write(fmt.Sprint(q.BrandNone), derefBool(q.HasVariants), derefBool(q.Featured))
 	// Tags are already de-duplicated by the parser; sort so that ?tags=a,b and
 	// ?tags=b,a share one cursor set.
 	sorted := append([]string(nil), q.Tags...)
@@ -141,4 +150,16 @@ func derefStr(s *string) string {
 		return ""
 	}
 	return *s
+}
+
+// derefBool renders a tri-state bool: "" for absent, "true"/"false" otherwise —
+// the same three tokens the wire and the stored export filters use.
+func derefBool(b *bool) string {
+	if b == nil {
+		return ""
+	}
+	if *b {
+		return "true"
+	}
+	return "false"
 }

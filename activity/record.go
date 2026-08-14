@@ -24,6 +24,10 @@ const (
 	EntityMedia        EntityType = "media"
 	EntityImport       EntityType = "import"
 	EntityExport       EntityType = "export"
+	// EntityBrand is wave 3 — brands. The enum value comes from migration 0010
+	// (ALTER TYPE activity_entity ADD VALUE 'brand'), so this constant is unusable
+	// against a database that has not applied it.
+	EntityBrand EntityType = "brand"
 )
 
 // Action matches the activity_action enum.

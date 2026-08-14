@@ -6,6 +6,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+
+	"github.com/escape/e-commerce-api/curation"
 )
 
 // SearchResult is everything the seam is allowed to return: identity and
@@ -54,7 +56,7 @@ type pgSearcher struct{}
 // product_categories automatically. Writing it by hand would work, but it would
 // train the codebase to rely on hand-written tenant predicates, and the one
 // place someone forgets is the breach.
-const filterSQL = `
+const filterSQLTemplate = `
       ($1 = '' OR %[1]s.search_vector @@ (SELECT tsq FROM q)
                OR %[1]s.name      ILIKE '%%' || $1 || '%%'
                OR %[1]s.sku::text ILIKE '%%' || $1 || '%%')
@@ -64,7 +66,56 @@ const filterSQL = `
   AND ($5::text[]         IS NULL OR %[1]s.tags && $5)
   AND ($6::uuid           IS NULL OR EXISTS (
         SELECT 1 FROM product_categories pc
-         WHERE pc.product_id = %[1]s.id AND pc.category_id = $6))`
+         WHERE pc.product_id = %[1]s.id AND pc.category_id = $6))
+  AND ($7::uuid           IS NULL     OR %[1]s.brand_id = $7)
+  AND ($8::boolean        IS NOT TRUE OR %[1]s.brand_id IS NULL)
+  AND ($9::boolean        IS NULL     OR %[1]s.has_variants = $9)`
+
+// filterBinds is the count of parameters filterSQL consumes, and the ONLY number
+// any other placeholder in this package may be written in terms of.
+//
+// THE WHOLE POINT: search.go used to hard-code $7 for the page size, $8/$9 for
+// the keyset and `args[:6]` for the standalone count query, so five sites shifted
+// on every new filter. Three modules each renumbering in one run would conflict,
+// and `args[:6]` is the site a green suite misses — every filter is
+// `($n IS NULL OR …)`, so a misnumbered parameter reads as "filter absent":
+// correct rows, wrong meta.total. Everything after the filter block is now
+// derived, and TestFilterBindsMatchesSQL asserts the highest $n in the assembled
+// predicate equals this constant.
+//
+// $1..$6 products (0003) · $7/$8 brands (0010) · $9 variants (0011) ·
+// $10 featured (0012, contributed by curation.FilterSQL).
+const filterBinds = 10
+
+// filterSQL is the whole predicate against one table alias.
+//
+// The `featured` clause comes from curation.FilterSQL rather than a copy of its
+// text: no other package writes SQL against product_curations
+// (featured-curation-contract.md §6). It takes TWO arguments — the caller owns the
+// positional index — which is a divergence from the design scaffolding's assumed
+// one-argument form (variants-contract.md §11.1) and is correct: the parameter's
+// index is only known here.
+func filterSQL(alias string) string {
+	return fmt.Sprintf(filterSQLTemplate, alias) + curation.FilterSQL(alias, filterBinds)
+}
+
+// filterArgs returns filterSQL's binds in filterSQL's order, and is the SINGLE
+// source of that order: search.go, seam.go and the empty-page count query all call
+// it, so no caller can slice the wrong prefix.
+func filterArgs(q ListQuery) []any {
+	return []any{
+		q.Q,                   // $1
+		nullStatus(q.Status),  // $2
+		q.PriceMin,            // $3
+		q.PriceMax,            // $4
+		nullTags(q.Tags),      // $5
+		q.CategoryID,          // $6
+		q.BrandID,             // $7
+		nullTrue(q.BrandNone), // $8
+		q.HasVariants,         // $9
+		q.Featured,            // $10
+	}
+}
 
 // Search runs one statement and returns one page of ids plus the exact total.
 //
@@ -76,16 +127,10 @@ const filterSQL = `
 func (pgSearcher) Search(ctx context.Context, tx pgx.Tx, q ListQuery, from *pageCursor) (SearchResult, error) {
 	col := q.sortCol()
 
-	// $1..$6 filters, $7 limit, $8 offset, $9/$10 keyset.
-	args := []any{
-		q.Q,
-		nullStatus(q.Status),
-		q.PriceMin,
-		q.PriceMax,
-		nullTags(q.Tags),
-		q.CategoryID,
-		q.Limit,
-	}
+	// $1..$filterBinds are the filters; the limit is always filterBinds+1 and the
+	// keyset/offset filterBinds+2 onward. Nothing below is written as a literal.
+	args := append(filterArgs(q), q.Limit)
+	limitPlaceholder := fmt.Sprintf("$%d", filterBinds+1)
 
 	keyset := ""
 	offset := "0"
@@ -100,13 +145,20 @@ func (pgSearcher) Search(ctx context.Context, tx pgx.Tx, q ListQuery, from *page
 			cmp = "<"
 		}
 		args = append(args, from.SortValue, from.ID)
-		keyset = fmt.Sprintf("  AND (%s, p.id) %s ($8::%s, $9::uuid)", col.expr, cmp, col.pgType)
+		keyset = fmt.Sprintf("  AND (%s, p.id) %s ($%d::%s, $%d::uuid)",
+			col.expr, cmp, filterBinds+2, col.pgType, filterBinds+3)
 	} else {
 		// Cold path: deep jump, expired cursor or a direct link. Bounded by
 		// design — limit <= 100 and the performance target is a 10k-product
-		// tenant, so the worst case is 10k index rows.
+		// tenant, so the worst case is 10k index rows. sort=featured always lands
+		// here; see ListQuery.usesKeyset.
 		args = append(args, (q.Page-1)*q.Limit)
-		offset = "$8"
+		offset = fmt.Sprintf("$%d", filterBinds+2)
+	}
+
+	join := ""
+	if q.needsCurationJoin() {
+		join = curation.SortJoin("p")
 	}
 
 	sql := fmt.Sprintf(`
@@ -117,16 +169,19 @@ SELECT p.id,
        (%[1]s)::text AS sort_value,
        (SELECT count(*) FROM products p2 WHERE %[2]s) AS total
   FROM products p
+  %[7]s
  WHERE %[3]s
 %[4]s
  ORDER BY %[5]s
- LIMIT $7 OFFSET %[6]s`,
+ LIMIT %[8]s OFFSET %[6]s`,
 		col.expr,
-		fmt.Sprintf(filterSQL, "p2"),
-		fmt.Sprintf(filterSQL, "p"),
+		filterSQL("p2"),
+		filterSQL("p"),
 		keyset,
 		q.orderBy(),
 		offset,
+		join,
+		limitPlaceholder,
 	)
 
 	rows, err := tx.Query(ctx, sql, args...)
@@ -140,14 +195,19 @@ SELECT p.id,
 	var lastID uuid.UUID
 	for rows.Next() {
 		var id uuid.UUID
-		var sortValue string
+		// NULLABLE. sort=featured's expression is c_feat.position, which is NULL for
+		// every uncurated product — the majority — so a plain string destination
+		// fails the scan on the first uncurated row and the whole list 500s. That is
+		// also why the cursor cannot be used for this sort at all; see
+		// ListQuery.usesKeyset.
+		var sortValue *string
 		var total int
 		if err := rows.Scan(&id, &sortValue, &total); err != nil {
 			return SearchResult{}, err
 		}
 		out.IDs = append(out.IDs, id)
 		out.Total = total
-		lastSort, lastID = sortValue, id
+		lastSort, lastID = derefStr(sortValue), id
 	}
 	if err := rows.Err(); err != nil {
 		return SearchResult{}, err
@@ -156,17 +216,27 @@ SELECT p.id,
 	if len(out.IDs) == 0 {
 		// A page past the end still needs the real total so meta is correct
 		// (PRD-T07: empty data, accurate meta, never a 404).
+		//
+		// filterArgs(q) — NOT args[:n]. A slice literal here is the one line a
+		// green suite will not catch: it makes meta.total ignore whichever filters
+		// fell outside the prefix while `data` honours them. TestMetaTotalHonours*
+		// is what stands between this line and production.
 		if err := tx.QueryRow(ctx, fmt.Sprintf(`
 WITH q AS (
     SELECT websearch_to_tsquery('simple', $1) || websearch_to_tsquery('english', $1) AS tsq
 )
-SELECT count(*) FROM products p2 WHERE %s`, fmt.Sprintf(filterSQL, "p2")),
-			args[:6]...).Scan(&out.Total); err != nil {
+SELECT count(*) FROM products p2 WHERE %s`, filterSQL("p2")),
+			filterArgs(q)...).Scan(&out.Total); err != nil {
 			return SearchResult{}, err
 		}
 		return out, nil
 	}
 
+	// No cursor for a sort whose key is not usable as one: handing back a boundary
+	// nothing may resume from would let a later change quietly start using it.
+	if !q.usesKeyset() {
+		return out, nil
+	}
 	out.Cursor = &pageCursor{SortValue: lastSort, ID: lastID}
 	return out, nil
 }
@@ -185,4 +255,13 @@ func nullTags(tags []string) any {
 		return nil
 	}
 	return tags
+}
+
+// nullTrue is the `IS NOT TRUE` filter form's companion: nil for false so the
+// predicate reads as "filter absent", true otherwise.
+func nullTrue(b bool) any {
+	if !b {
+		return nil
+	}
+	return true
 }

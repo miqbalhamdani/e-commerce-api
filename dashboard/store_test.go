@@ -30,14 +30,19 @@ func unreachableRedis(t *testing.T) *redis.Client {
 	return c
 }
 
-// The SeedTwoOrgs fixture already gives each org exactly one active product,
-// one category, three memberships and one `organization`/`created` activity
-// row. Every expectation below is written relative to that baseline, so a
-// change to the fixture fails loudly here rather than silently shifting a
-// number.
+// The SeedTwoOrgs fixture already gives each org FIVE active products, one
+// category, three memberships and one `organization`/`created` activity row.
+// Every expectation below is written relative to that baseline, so a change to
+// the fixture fails loudly here rather than silently shifting a number — which
+// is exactly what happened when wave 3's featured-curation seed landed.
+//
+// Why five. The curation fixture needs five products per org to write a
+// deliberately NON-SEQUENTIAL featured order (positions 3,0,4,1,2), so the
+// original one product became one plus four (internal/testutil/testutil.go).
+// All five are `active`, so seedProducts and seedActive moved together.
 const (
-	seedProducts   = 1
-	seedActive     = 1
+	seedProducts   = 5
+	seedActive     = 5
 	seedCategories = 1
 	seedMembers    = 3
 	seedActivity   = 1

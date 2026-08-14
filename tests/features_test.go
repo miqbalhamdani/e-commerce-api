@@ -342,30 +342,47 @@ func TestFEAT_T08_RBAC_T10_GatedRouteAndGatePrecedence(t *testing.T) {
 // FEAT-T05 / FEAT-T06 — disable blocking
 // ---------------------------------------------------------------------------
 
-// createVariantsTable stands in for the LATER variants migration. Its init()
-// counter is already registered above; this is the other half — the table
-// appearing — and nothing in feature/ changes for either.
-func createVariantsTable(t *testing.T, h *harness) {
+// seedVariantProduct writes one real product with two real variants, through the
+// admin pool, and returns the product id.
+//
+// The variant rows go into the table migration 0011 creates — there is no stub
+// here any more. option_names is set on the parent in the same breath, with
+// matching cardinality, because cardinality(option_values) ==
+// cardinality(option_names) is a Go-side invariant that a direct insert bypasses,
+// and an inconsistent fixture makes a legitimate future assertion fail for a
+// reason that is not a bug.
+//
+// TWO variants on ONE product, deliberately: the registered counter is
+// `count(distinct product_id)`, so the number under test is 1 while the row count
+// is 2, and a counter that quietly became `count(*)` fails here.
+func seedVariantProduct(t *testing.T, h *harness, org uuid.UUID) uuid.UUID {
 	t.Helper()
+	productID := uuid.New()
 	h.exec(`
-		create table product_variants (
-		    id              uuid primary key default gen_random_uuid(),
-		    organization_id uuid not null references organizations(id) on delete cascade,
-		    product_id      uuid not null,
-		    name            text not null
-		)`)
-	h.exec(`alter table product_variants enable row level security`)
-	h.exec(`alter table product_variants force row level security`)
-	h.exec(`create policy tenant_isolation on product_variants for all to app_rw
-	          using (organization_id = (select app_current_org()))
-	          with check (organization_id = (select app_current_org()))`)
-	h.exec(`grant select, insert, update, delete on product_variants to app_rw`)
+		insert into products
+		    (id, organization_id, name, sku, price, status, option_names, created_by)
+		values ($1, $2, 'Seed Tee', 'FEAT-T05-TEE', 19.99, 'active', array['Colour'], $3)`,
+		productID, org, h.userIDOf("admin@acme.test"))
+	for i, colour := range []string{"Red", "Blue"} {
+		h.exec(`
+			insert into product_variants
+			    (organization_id, product_id, option_values, sku, price, position)
+			values ($1, $2, array[$3::text], $4, 19.99, $5)`,
+			org, productID, colour, "FEAT-T05-TEE-"+colour, i)
+	}
+	return productID
 }
 
 // FEAT-T05 — disabling a module with a BlocksDisable counter and data present is
 // refused with *InUseError, and succeeds once the data is gone. Enabling is
 // never blocked. There is no force parameter and no option that could grow into
 // one.
+//
+// This is now proved against the REAL product_variants table. Before migration
+// 0011 the test stubbed the table itself, which is no longer possible (the stub
+// collides, 42P07) and no longer necessary. The absent-table tolerance that stub
+// also exercised is proved separately, and honestly, in
+// TestFEAT_T05_AbsentCounterTableCountsAsZero below.
 func TestFEAT_T05_DisableBlockedWhileInUse(t *testing.T) {
 	h := newHarness(t)
 	h.signupAndVerify("Admin", "admin@acme.test", "Acme")
@@ -373,17 +390,14 @@ func TestFEAT_T05_DisableBlockedWhileInUse(t *testing.T) {
 	adminID := uuid.New()
 	ctx := context.Background()
 
-	// Table-absent tolerance: with product_variants nonexistent the counter reads
-	// zero, so the disable succeeds today and starts being blocked the moment the
-	// variants run lands — with no edit to feature/.
+	// The table exists and is EMPTY, so the counter reads zero and the disable
+	// succeeds. This is the "no module data yet" half of the rule, and it is what
+	// every organization looks like until it saves its first variant.
 	setFlag(t, h.db, org, feature.Variants, true, adminID)
 	setFlag(t, h.db, org, feature.Variants, false, adminID)
 
-	createVariantsTable(t, h)
 	setFlag(t, h.db, org, feature.Variants, true, adminID) // enabling is never blocked
-	productID := uuid.New()
-	h.exec(`insert into product_variants (organization_id, product_id, name) values ($1, $2, 'Red')`, org, productID)
-	h.exec(`insert into product_variants (organization_id, product_id, name) values ($1, $2, 'Blue')`, org, productID)
+	seedVariantProduct(t, h, org)
 
 	_, err := db.WithTenantTxAs(ctx, h.db.Pool, org, uuid.Nil, func(tx pgx.Tx) (feature.Change, error) {
 		return feature.SetForOrg(ctx, tx, org, feature.Variants, false, adminID)
@@ -425,6 +439,87 @@ func TestFEAT_T05_DisableBlockedWhileInUse(t *testing.T) {
 	setFlag(t, h.db, org, feature.Variants, false, adminID)
 	if st := listFlags(t, h.db, org)[feature.Variants]; st.Enabled || !st.CanDisable {
 		t.Fatalf("disable must succeed once the data is gone: %+v", st)
+	}
+}
+
+// FEAT-T05, the tolerance half — a counter whose TABLE HAS NOT SHIPPED reads zero
+// instead of erroring, so a BlocksDisable counter for a module whose migration has
+// not landed does not block the disable and does not abort the transaction.
+//
+// This guarantee used to be proved by stubbing product_variants before migration
+// 0011 existed. It cannot be proved that way any more — 0011 creates the table for
+// real and the stub collides with 42P07 — and it should not be: the honest shape of
+// the case is a counter registered by a module whose OWN migration has not been
+// applied yet, which is what the NEXT module will look like on a database that has
+// its code but not its schema. That is what is asserted here.
+//
+// Two details carry the weight:
+//
+//   - The Query deliberately names the missing table. The ONLY way UsageFor can
+//     answer zero is the to_regclass short-circuit in runCounter — if that
+//     tolerance is ever removed, this fails with 42P01 rather than quietly
+//     counting something else.
+//   - BlocksDisable is true, because "reads zero" is not the guarantee that
+//     matters on its own. The guarantee is that a blocking counter over an absent
+//     table still lets the disable through, which is the behaviour a half-migrated
+//     database depends on.
+//
+// The counter stays registered for the rest of this test binary, by design:
+// RegisterUsage is idempotent per Label and this Label's table never exists, so it
+// reads zero everywhere and pollutes nothing. FEAT-T02 iterates every usage label
+// and requires zero, which this satisfies by construction.
+func TestFEAT_T05_AbsentCounterTableCountsAsZero(t *testing.T) {
+	h := newHarness(t)
+	h.signupAndVerify("Admin", "admin@acme.test", "Acme")
+	org := h.orgIDOf("acme")
+	adminID := uuid.New()
+	ctx := context.Background()
+
+	const (
+		label   = "products_with_unshipped_widgets"
+		missing = "product_widgets_no_migration_ever_created"
+	)
+	feature.RegisterUsage(feature.Variants, feature.Counter{
+		Label:         label,
+		Table:         missing,
+		Query:         `select count(distinct product_id) from ` + missing,
+		BlocksDisable: true,
+		Reason: func(n int) string {
+			return fmt.Sprintf("%d products have widgets. The tenant must remove them first.", n)
+		},
+	})
+
+	usage, err := db.WithTenantTxAs(ctx, h.db.Pool, org, uuid.Nil,
+		func(tx pgx.Tx) (feature.Usage, error) {
+			return feature.UsageFor(ctx, tx, feature.Variants)
+		})
+	if err != nil {
+		t.Fatalf("UsageFor with an absent counter table: %v — an absent table must "+
+			"count as zero, never as an error", err)
+	}
+	n, present := usage.Counts[label]
+	if !present {
+		t.Fatalf("usage = %v: a counter over an absent table must still report its label", usage.Counts)
+	}
+	if n != 0 {
+		t.Fatalf("usage[%s] = %d, want 0", label, n)
+	}
+	if usage.BlockingCount != 0 || usage.BlockedReason != nil {
+		t.Fatalf("an absent table blocked the disable: BlockingCount=%d reason=%v",
+			usage.BlockingCount, usage.BlockedReason)
+	}
+
+	// The real product_variants table exists here and is empty, so the ONLY
+	// BlocksDisable counter that could refuse this is the one over the missing
+	// table. The disable succeeding is the whole point.
+	setFlag(t, h.db, org, feature.Variants, true, adminID)
+	setFlag(t, h.db, org, feature.Variants, false, adminID)
+	if st := listFlags(t, h.db, org)[feature.Variants]; st.Enabled || !st.CanDisable {
+		t.Fatalf("a BlocksDisable counter whose table has not shipped must not "+
+			"block a disable: %+v", st)
+	}
+	if st := listFlags(t, h.db, org)[feature.Variants]; st.Usage[label] != 0 {
+		t.Fatalf("the admin view disagrees with UsageFor: %v", st.Usage)
 	}
 }
 
@@ -522,6 +617,19 @@ func TestFEAT_T07_NoTenantFeatureRoute(t *testing.T) {
 		t.Fatal("router does not expose chi.Routes")
 	}
 	err := chi.Walk(router, func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
+		// /v1/featured is the featured-CURATION list — a catalogue resource that
+		// happens to start with the same seven letters as "feature". It is not a
+		// flag surface: it reads and writes product_curations and cannot observe
+		// or change organization_features. The substring match below is
+		// deliberately kept broad (a narrower one would miss /v1/org/features or
+		// /v1/settings/module-flags), so the one legitimate collision is named
+		// here as an exemption rather than by weakening the match.
+		//
+		// The exemption is anchored on the full path, so a hypothetical
+		// /v1/features or /v1/x/featured-flags is still caught.
+		if containsFold(route, "/v1/featured/") || route == "/v1/featured" {
+			return nil
+		}
 		if containsFold(route, "feature") || containsFold(route, "module") {
 			t.Errorf("route table exposes %s %s", method, route)
 		}

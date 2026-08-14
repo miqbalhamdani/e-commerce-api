@@ -19,6 +19,7 @@ import (
 	"github.com/escape/e-commerce-api/db"
 	"github.com/escape/e-commerce-api/internal/blob"
 	"github.com/escape/e-commerce-api/plan"
+	"github.com/escape/e-commerce-api/product"
 	"github.com/escape/e-commerce-api/web"
 )
 
@@ -424,6 +425,10 @@ func (w *Worker) flush(ctx context.Context, p ProcessPayload, item WorkItem,
 				}
 
 				productIDs := make([]uuid.UUID, 0, len(writable))
+				// Every id the batch actually wrote, category column or not: the
+				// from-price recompute below needs all of them, while productIDs
+				// carries only the rows whose category links are being replaced.
+				upserted := make([]uuid.UUID, 0, len(writable))
 				for _, r := range writable {
 					if _, dup := missing[r.SKUKey]; dup {
 						// IMP-T03: update_existing_by_sku = false and the SKU is
@@ -464,6 +469,7 @@ func (w *Worker) flush(ctx context.Context, p ProcessPayload, item WorkItem,
 					if r.Row > next.ResumeAfterRow {
 						next.ResumeAfterRow = r.Row
 					}
+					upserted = append(upserted, id)
 					if r.HasCategoryColumn {
 						productIDs = append(productIDs, id)
 						links[id] = catByRow[r.Row]
@@ -471,6 +477,23 @@ func (w *Worker) flush(ctx context.Context, p ProcessPayload, item WorkItem,
 				}
 
 				if err := replaceCategoryLinks(ctx, tx, productIDs, links); err != nil {
+					return Counters{}, err
+				}
+
+				// THE UPSERT WRITES products.price DIRECTLY, and on a product with
+				// has_variants that column is DERIVED from min(active variant price).
+				// Without this call an import leaves the two disagreeing until the
+				// next variant save. The defect is INVISIBLE on a same-day re-import
+				// — the exported value IS the current from-price, so the same number
+				// is written back — and visible on a stale or hand-edited sheet,
+				// which is exactly why it is easy to miss in testing.
+				//
+				// product.RecomputeFromPrice, not a CASE expression here: one owner
+				// for the derived column (variants-contract.md §7). It runs in THIS
+				// batch transaction, so it commits and rolls back with the batch, and
+				// it is a probe-guarded no-op before migration 0011 and for every
+				// product without variants.
+				if err := product.RecomputeFromPrice(ctx, tx, upserted); err != nil {
 					return Counters{}, err
 				}
 			}

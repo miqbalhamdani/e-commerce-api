@@ -167,6 +167,31 @@ var TenantTables = []string{
 	// — the platform admin re-enters under a tenant it already proved, so the
 	// standard policy applies to its writes exactly as to a request's.
 	"organization_features",
+	// wave 3 — brands (migration 0010). products is already listed; brand_id is a
+	// column on an already-covered table and adds no entry of its own.
+	"brands",
+	// wave 3 — variants (migration 0011). products is already listed;
+	// option_names / variant_index / has_variants are columns on an
+	// already-covered table and add no entry of their own. product_variants IS
+	// tenant-owned: it carries its own denormalized organization_id plus a
+	// composite same-org FK to products, so the standard policy applies
+	// unchanged.
+	"product_variants",
+	// wave 3 — featured curation (migration 0012). product_curations is
+	// tenant-owned and carries its own denormalized organization_id plus a
+	// composite same-org FK to products, so the standard policy applies
+	// unchanged. LiveTenantTables already skips it until 0012 is applied.
+	"product_curations",
+	// wave 3 — marketplace links (migration 0013). product_marketplace_links is a
+	// join-shaped CHILD of a tenant-owned entity: it carries its own denormalized
+	// organization_id, its own tenant_isolation policy, and a composite same-org FK
+	// (organization_id, product_id) -> products (organization_id, id), so an Org A
+	// link can never point at an Org B product (ISO-T04, ISO-T09). It has NO
+	// updated_at column and no set_updated_at trigger, deliberately — a link is
+	// never updated in place, the replace-set deletes and re-inserts — so any future
+	// assertion that every tenant table has updated_at must exempt it.
+	// LiveTenantTables already skips it until 0013 is applied.
+	"product_marketplace_links",
 }
 
 // LiveTenantTables returns the subset of TenantTables that actually exists in
@@ -421,6 +446,117 @@ func seedOrg(t *testing.T, ctx context.Context, d *DB, name, slug string) Org {
 				t.Fatalf("testutil: seed product_images %s: %v", name, err)
 			}
 		}
+
+		// product_variants (migration 0011). Same reason as everything above:
+		// ISO-T06 proves RLS by asserting a zero result, and a zero result from an
+		// empty table proves nothing.
+		//
+		// EXACTLY ONE variant, deliberately. A product with one variant exports as
+		// ONE CSV row, exactly as a product with none does (variants-contract.md
+		// §7.2), so no export row count anywhere in the suite moves. Two would.
+		//
+		// option_names is written in the SAME statement set as the variant, with
+		// matching cardinality, because the arity invariant
+		// (cardinality(option_values) == cardinality(option_names)) is enforced in
+		// Go and this fixture bypasses that chokepoint — an inconsistent fixture
+		// would make a legitimate future assertion fail for a reason that is not a
+		// bug. price is left at the product's 19.99 and the variant's price is the
+		// same value, so the derived from-price already agrees and a later
+		// RecomputeFromPrice is a genuine no-op.
+		var hasVariants bool
+		if err := d.AdminPool.QueryRow(ctx,
+			`select to_regclass('product_variants') is not null`).Scan(&hasVariants); err != nil {
+			t.Fatalf("testutil: probe product_variants: %v", err)
+		}
+		if hasVariants {
+			if _, err := d.AdminPool.Exec(ctx,
+				`update products set option_names = array['Size'] where id = $1`,
+				productID); err != nil {
+				t.Fatalf("testutil: seed option_names %s: %v", name, err)
+			}
+			if _, err := d.AdminPool.Exec(ctx, `
+				insert into product_variants
+				    (organization_id, product_id, option_values, sku, price, position)
+				values ($1, $2, array['M'], $3, 19.99, 0)`,
+				org.ID, productID, "SEEDVAR-"+strings.ToUpper(slug)); err != nil {
+				t.Fatalf("testutil: seed product_variants %s: %v", name, err)
+			}
+		}
+
+		// product_curations (migration 0012). Five rows per org, at
+		// deliberately NON-SEQUENTIAL positions: docs/05 §56, and a read that
+		// accidentally orders by id or created_at must not pass. Same reason as
+		// everything above — ISO-T06 proves RLS by asserting a zero result, and a
+		// zero result from an empty table proves nothing.
+		var hasCurations bool
+		if err := d.AdminPool.QueryRow(ctx,
+			`select to_regclass('product_curations') is not null`).Scan(&hasCurations); err != nil {
+			t.Fatalf("testutil: probe product_curations: %v", err)
+		}
+		if hasCurations {
+			// Four more active products, so there are five to curate.
+			ids := []uuid.UUID{productID}
+			for i := 1; i < 5; i++ {
+				var extra uuid.UUID
+				if err := d.AdminPool.QueryRow(ctx, `
+					insert into products (organization_id, name, sku, price, status, created_by)
+					values ($1, $2, $3, 19.99, 'active', $4) returning id`,
+					org.ID, fmt.Sprintf("Seed Featured %s %d", slug, i),
+					fmt.Sprintf("SEEDFEAT-%s-%d", strings.ToUpper(slug), i),
+					org.Admin.ID).Scan(&extra); err != nil {
+					t.Fatalf("testutil: seed featured product %s: %v", name, err)
+				}
+				ids = append(ids, extra)
+			}
+			// Positions 3, 0, 4, 1, 2 — not id order, and not dense-ascending.
+			for i, pos := range []int{3, 0, 4, 1, 2} {
+				if _, err := d.AdminPool.Exec(ctx, `
+					insert into product_curations
+					    (organization_id, product_id, position, created_by)
+					values ($1, $2, $3, $4)`,
+					org.ID, ids[i], pos, org.Admin.ID); err != nil {
+					t.Fatalf("testutil: seed product_curations %s: %v", name, err)
+				}
+			}
+		}
+
+		// product_marketplace_links (migration 0013). Same reason as everything
+		// above — ISO-T06 proves RLS by asserting a zero result, and a zero result
+		// from an empty table proves nothing.
+		//
+		// TWO rows at NON-SEQUENTIAL positions and on the SAME marketplace. Both
+		// choices are deliberate: positions 1 and 0 (not 0 and 1) mean a read that
+		// accidentally orders by id or created_at does not pass, and two `shopee`
+		// rows on one product encode MKT-T05 — uniqueness is on
+		// (product_id, position), never on (product_id, marketplace).
+		//
+		// The links attach to the FIRST product only, so this composes with the
+		// four extra products the curation block above creates.
+		var hasMarketplaceLinks bool
+		if err := d.AdminPool.QueryRow(ctx,
+			`select to_regclass('product_marketplace_links') is not null`).Scan(&hasMarketplaceLinks); err != nil {
+			t.Fatalf("testutil: probe product_marketplace_links: %v", err)
+		}
+		if hasMarketplaceLinks {
+			for _, seedLink := range []struct {
+				marketplace string
+				label       any
+				url         string
+				position    int
+			}{
+				{"shopee", "Seed Outlet " + slug, "https://shopee.co.id/seed-" + slug + "/outlet", 1},
+				{"shopee", nil, "https://shopee.co.id/seed-" + slug + "/main", 0},
+			} {
+				if _, err := d.AdminPool.Exec(ctx, `
+					insert into product_marketplace_links
+					    (organization_id, product_id, marketplace, label, url, position)
+					values ($1, $2, $3::marketplace, $4, $5, $6)`,
+					org.ID, productID, seedLink.marketplace, seedLink.label,
+					seedLink.url, seedLink.position); err != nil {
+					t.Fatalf("testutil: seed product_marketplace_links %s: %v", name, err)
+				}
+			}
+		}
 	}
 
 	// import_jobs / import_job_errors / export_jobs (migration 0005). Same
@@ -517,6 +653,26 @@ func seedOrg(t *testing.T, ctx context.Context, d *DB, name, slug string) Org {
 			    on conflict (organization_id, feature) do update set enabled = excluded.enabled`,
 			org.ID, slug == "org-a"); err != nil {
 			t.Fatalf("testutil: seed organization_features %s: %v", name, err)
+		}
+	}
+
+	// brands (migration 0010). Same reason as everything above: ISO-T06 proves RLS
+	// by asserting a zero result, and a zero result from an empty table proves
+	// nothing. The seeded PRODUCT is deliberately left UNBRANDED — that is the
+	// state 0010 leaves every pre-existing row in, and the brands package's own
+	// tests attach products themselves.
+	var hasBrands bool
+	if err := d.AdminPool.QueryRow(ctx,
+		`select to_regclass('brands') is not null`).Scan(&hasBrands); err != nil {
+		t.Fatalf("testutil: probe brands: %v", err)
+	}
+	if hasBrands {
+		if _, err := d.AdminPool.Exec(ctx, `
+			insert into brands (organization_id, name, slug, website_url)
+			values ($1, $2, $3, $4)`,
+			org.ID, "Seed Brand "+slug, "seed-brand-"+slug,
+			"https://seed-"+slug+".example.test"); err != nil {
+			t.Fatalf("testutil: seed brands %s: %v", name, err)
 		}
 	}
 

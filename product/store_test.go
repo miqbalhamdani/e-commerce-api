@@ -14,6 +14,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/escape/e-commerce-api/db"
+	"github.com/escape/e-commerce-api/feature"
 	"github.com/escape/e-commerce-api/internal/testutil"
 	"github.com/escape/e-commerce-api/web"
 )
@@ -68,13 +69,38 @@ func newEnvOpt(t *testing.T, withRedis bool) *env {
 		rdb:   rdb,
 		seed:  seed,
 		store: NewStore(d.Pool, rdb),
-		ctxA:  db.WithOrg(ctx, seed.A.ID, seed.A.Admin.ID),
-		ctxB:  db.WithOrg(ctx, seed.B.ID, seed.B.Admin.ID),
+		ctxA:  withAllFeatures(db.WithOrg(ctx, seed.A.ID, seed.A.Admin.ID), seed.A),
+		ctxB:  withAllFeatures(db.WithOrg(ctx, seed.B.ID, seed.B.Admin.ID), seed.B),
 	}
 	e.catA = e.seedCategory(t, seed.A.ID, "Apparel", "apparel")
 	e.catA2 = e.seedCategory(t, seed.A.ID, "Footwear", "footwear")
 	e.catB = e.seedCategory(t, seed.B.ID, "Foreign", "foreign")
 	return e
+}
+
+// withAllFeatures attaches a web.Identity with EVERY module on.
+//
+// The store reads the resolved flag map off the context (decorateFeatures), so a
+// context carrying only db.WithOrg fails closed and every v3 field is omitted —
+// which is the correct production behaviour for a worker and the wrong fixture for
+// a store test. Cases that need a module OFF build their own context with
+// withFeatures.
+func withAllFeatures(ctx context.Context, org testutil.Org) context.Context {
+	return withFeatures(ctx, org, feature.Set{
+		feature.Brands:           true,
+		feature.Variants:         true,
+		feature.Featured:         true,
+		feature.MarketplaceLinks: true,
+	})
+}
+
+func withFeatures(ctx context.Context, org testutil.Org, set feature.Set) context.Context {
+	return web.WithIdentity(ctx, web.Identity{
+		UserID:   org.Admin.ID,
+		OrgID:    org.ID,
+		Role:     web.RoleAdmin,
+		Features: set,
+	})
 }
 
 // seedCategory writes a category with the admin pool, bypassing RLS: org B's

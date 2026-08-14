@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/escape/e-commerce-api/curation"
 	"github.com/escape/e-commerce-api/web"
 )
 
@@ -20,6 +21,14 @@ const (
 	MaxImageIDs   = 10
 	MaxNameChars  = 200
 	MaxSKUChars   = 64
+
+	// Variant limits. MaxOptionNames and MaxVariants are FIXED ceilings that no
+	// plan raises, so exceeding either is 422 LIMIT_EXCEEDED, never 402.
+	MaxOptionNames       = 3
+	MaxOptionNameChars   = 40
+	MaxOptionValueChars  = 60
+	MaxVariants          = 100
+	MaxVariantIndexChars = 65536 // mirrors the products_variant_index_len CHECK
 )
 
 // skuPattern is the accepted SKU alphabet. Deliberately narrow: a SKU is an
@@ -54,7 +63,21 @@ var sortable = map[string]sortColumn{
 	"created_at": {expr: "p.created_at", pgType: "timestamptz"},
 	"updated_at": {expr: "p.updated_at", pgType: "timestamptz"},
 	"relevance":  {expr: "ts_rank_cd(p.search_vector, (SELECT tsq FROM q))", pgType: "real"},
+	// Built from curation's exported constants rather than a second copy of the
+	// strings, so the alias, the expression and the cast can never drift from the
+	// join that introduces them (featured-curation-contract.md §7.2).
+	SortFeatured: {expr: curation.SortExpr, pgType: curation.SortPgType},
 }
+
+// SortFeatured is the one sort key that needs a join, a bespoke ORDER BY and the
+// cold path. Named so the three special cases are greppable.
+const SortFeatured = "featured"
+
+// needsCurationJoin reports whether the assembled statement must carry
+// curation.SortJoin. BOTH statement builders ask — search.go for the list and
+// seam.go for the CSV export, or an export sorted by featured silently falls back
+// to the default order.
+func (q ListQuery) needsCurationJoin() bool { return q.SortKey == SortFeatured }
 
 // The only two direction values that can ever reach SQL. Note these are
 // constants selected by a boolean, never a string taken from input.
@@ -86,6 +109,16 @@ type ListQuery struct {
 	PriceMax   *string
 	Tags       []string
 
+	// BrandID is ?brand_id=<uuid>. BrandNone is ?brand_id=none — "unbranded
+	// only", a DIFFERENT predicate from BrandID == nil, which means "no brand
+	// filter at all".
+	BrandID   *uuid.UUID
+	BrandNone bool
+
+	// HasVariants and Featured are tri-state: nil = no filter, else the value.
+	HasVariants *bool
+	Featured    *bool
+
 	SortKey string // whitelist key, for the cache key and for tests
 	SortDir string // dirASC or dirDESC
 	Desc    bool
@@ -104,8 +137,22 @@ func (q ListQuery) sortCol() sortColumn { return sortable[q.SortKey] }
 // it, keyset paging over a non-unique column like price or status silently
 // skips and repeats rows across page boundaries.
 func (q ListQuery) orderBy() string {
+	// featured has a documented secondary key (docs/02 §934) and NULLS LAST in
+	// both directions, which the generic form cannot express. curation owns the
+	// fragment; this package must not write a second copy.
+	if q.SortKey == SortFeatured {
+		return curation.SortOrderBy(q.SortDir)
+	}
 	return q.sortCol().expr + " " + q.SortDir + ", p.id " + q.SortDir
 }
+
+// usesKeyset reports whether this sort can be paged by keyset.
+//
+// featured CANNOT: the cursor column is NULL for the majority of rows and
+// (NULL, id) > (NULL, id) is not a usable comparison, so the cold OFFSET path is
+// forced. Bounded by design — limit <= 100 against a 10k-product target of
+// p95 < 400ms (featured-curation-contract.md §7.2).
+func (q ListQuery) usesKeyset() bool { return q.SortKey != SortFeatured }
 
 // ParseListQuery validates every query parameter of GET /products.
 //
@@ -146,6 +193,29 @@ func parseFilterValues(v url.Values, out *ListQuery) error {
 		// pre-check: a pre-check would tell the caller whether a uuid exists
 		// in some other tenant.
 		out.CategoryID = &id
+	}
+
+	// brand_id parses like category_id, plus the one non-UUID value `none`
+	// (matched case-insensitively). Existence is NOT pre-checked, for the same
+	// reason: a pre-check would tell the caller whether a uuid exists in some
+	// other tenant. An unknown id yields an empty page.
+	if raw := strings.TrimSpace(v.Get("brand_id")); raw != "" {
+		if strings.EqualFold(raw, "none") {
+			out.BrandNone = true
+		} else {
+			id, err := uuid.Parse(raw)
+			if err != nil {
+				return fieldIssue("brand_id", "invalid_uuid")
+			}
+			out.BrandID = &id
+		}
+	}
+
+	if err := parseTriBool(v, "has_variants", &out.HasVariants); err != nil {
+		return err
+	}
+	if err := parseTriBool(v, "featured", &out.Featured); err != nil {
+		return err
 	}
 
 	if raw := strings.TrimSpace(v.Get("status")); raw != "" {
@@ -196,6 +266,36 @@ func parseFilterValues(v url.Values, out *ListQuery) error {
 	}
 
 	return parseSort(strings.TrimSpace(v.Get("sort")), out)
+}
+
+// parseTriBool accepts EXACTLY "true" and "false". Absent or "" means nil, i.e.
+// no filter.
+//
+// Anything else — including "1", "yes" and "TRUE" — is
+// {field, "must_be_boolean"}, never a silent default: a silent default would turn
+// a client typo into "you are looking at the whole catalogue".
+//
+// DIVERGENCE, recorded in variants-contract.md §11, from the run's design
+// scaffolding, which specified the issue code
+// `unsupported_value`. featured-curation-contract.md §7.1 fixes `must_be_boolean`
+// for ?featured=, and the contract wins; the same code is used for ?has_variants=
+// so one grammar has one error.
+func parseTriBool(v url.Values, name string, dst **bool) error {
+	raw := strings.TrimSpace(v.Get(name))
+	if raw == "" {
+		return nil
+	}
+	switch raw {
+	case "true":
+		t := true
+		*dst = &t
+	case "false":
+		f := false
+		*dst = &f
+	default:
+		return fieldIssue(name, "must_be_boolean")
+	}
+	return nil
 }
 
 // parseSort resolves the sort parameter against the closed whitelist.

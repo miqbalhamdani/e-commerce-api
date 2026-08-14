@@ -1,10 +1,13 @@
 package product
 
 import (
+	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/google/uuid"
 
+	"github.com/escape/e-commerce-api/marketplacelink"
 	"github.com/escape/e-commerce-api/web"
 )
 
@@ -55,7 +58,32 @@ func normalizeCreate(in *CreateInput) error {
 		issues = append(issues, web.FieldIssue{Field: "image_ids", Issue: "too_long"})
 	}
 
-	return asError(issues)
+	if err := asError(issues); err != nil {
+		return err
+	}
+	return checkMarketplaceLinks(in.MarketplaceLinks)
+}
+
+// checkMarketplaceLinks runs the link validator and returns its ready-made error.
+//
+// It runs AFTER the product's own field issues have been reported, not merged
+// with them: marketplacelink.Validate owns a complete *web.APIError — either the
+// 400 with dot-indexed `marketplace_links.N.field` paths, or the 422
+// LIMIT_EXCEEDED for the 8-link ceiling — and a 422 cannot be merged into a 400's
+// issue array. A body with both a bad `name` and a bad link therefore reports the
+// name first; the form fixes it, resubmits, and gets every link issue at once.
+//
+// Validate normalises IN PLACE (trimming labels, collapsing "" to nil), so the
+// value the store writes is the value that was checked. Nil and empty are both
+// valid: clearing the set is always allowed.
+func checkMarketplaceLinks(in Optional[[]marketplacelink.Input]) error {
+	if !in.Set {
+		return nil
+	}
+	if err := marketplacelink.Validate(in.Value); err != nil {
+		return err
+	}
+	return nil
 }
 
 // normalizeUpdate validates the fields that are actually present. A field the
@@ -122,10 +150,20 @@ func normalizeUpdate(in *UpdateInput) error {
 		}
 	}
 
+	// A body naming ONLY marketplace_links is a legitimate PATCH, so it counts
+	// towards `any`. The links themselves are validated after the field issues —
+	// see checkMarketplaceLinks.
+	if in.MarketplaceLinks.Set {
+		any = true
+	}
+
 	if !any {
 		issues = append(issues, web.FieldIssue{Field: "body", Issue: "required"})
 	}
-	return asError(issues)
+	if err := asError(issues); err != nil {
+		return err
+	}
+	return checkMarketplaceLinks(in.MarketplaceLinks)
 }
 
 // normalizeBulk validates the bulk envelope.
@@ -161,6 +199,140 @@ func normalizeBulk(in *BulkInput) error {
 	}
 
 	return asError(issues)
+}
+
+// normalizeReplaceVariants validates and canonicalises a PUT
+// /products/{id}/variants body.
+//
+// FIRST FAILURE WINS, one issue per response, in the order below. That differs
+// from normalizeCreate, which collects every issue: a variant set is up to 100
+// rows and returning 100 issues for one bad column helps nobody, while the client
+// grid can only usefully surface one row at a time anyway.
+//
+// Option names and values are STORED AS TYPED. Both are compared
+// case-insensitively — names for duplicate detection here, values for
+// duplicate-combination detection in the store.
+func normalizeReplaceVariants(in *ReplaceVariantsInput) error {
+	// Absent is a missing field; present-but-empty is a legitimate clear-the-set.
+	// This is exactly why both fields are *[]T — see ReplaceVariantsInput.
+	if in.OptionNames == nil {
+		return fieldIssue("option_names", "required")
+	}
+	if in.Variants == nil {
+		return fieldIssue("variants", "required")
+	}
+
+	// 1. option_names.
+	names := *in.OptionNames
+	seen := map[string]struct{}{}
+	for i := range names {
+		names[i] = strings.TrimSpace(names[i])
+		switch {
+		case names[i] == "":
+			return fieldIssue("option_names", "required")
+		case len(names[i]) > MaxOptionNameChars:
+			return fieldIssue("option_names", "too_long")
+		}
+		key := strings.ToLower(names[i])
+		if _, dup := seen[key]; dup {
+			return fieldIssue("option_names", "duplicate_value")
+		}
+		seen[key] = struct{}{}
+	}
+	// A FIXED CAP IS NOT A MALFORMED FIELD: 422 LIMIT_EXCEEDED, never 400 and
+	// never the upgrade modal (VAR-T04).
+	if len(names) > MaxOptionNames {
+		return (&ErrVariantLimit{
+			Field: "option_names", Limit: MaxOptionNames, Given: len(names),
+		}).APIError()
+	}
+	*in.OptionNames = names
+
+	// 2. variants — the count ceiling, before any per-row work.
+	variants := *in.Variants
+	if len(variants) > MaxVariants {
+		return (&ErrVariantLimit{
+			Field: "variants", Limit: MaxVariants, Given: len(variants),
+		}).APIError()
+	}
+
+	for i := range variants {
+		v := &variants[i]
+
+		// 3. Arity. The store re-checks under the row lock; this is the fast fail.
+		if len(v.OptionValues) != len(names) {
+			return fieldIssue(fmt.Sprintf("variants.%d.option_values", i), "arity_mismatch")
+		}
+
+		// 4. Each option value.
+		for j := range v.OptionValues {
+			v.OptionValues[j] = strings.TrimSpace(v.OptionValues[j])
+			switch {
+			case v.OptionValues[j] == "":
+				return fieldIssue(fmt.Sprintf("variants.%d.option_values", i), "required")
+			case len(v.OptionValues[j]) > MaxOptionValueChars:
+				return fieldIssue(fmt.Sprintf("variants.%d.option_values", i), "too_long")
+			}
+		}
+
+		// 5. Money, through the SEAM's validator, so import, API and variants
+		// agree on what a decimal is.
+		price, err := ParseMoney(v.Price)
+		if err != nil {
+			return fieldIssue(fmt.Sprintf("variants.%d.price", i), issueOf(err))
+		}
+		v.Price = price
+		if v.CompareAtPrice != nil {
+			cap, err := ParseMoney(*v.CompareAtPrice)
+			if err != nil {
+				return fieldIssue(fmt.Sprintf("variants.%d.compare_at_price", i), issueOf(err))
+			}
+			v.CompareAtPrice = &cap
+		}
+
+		// 6. sku. nil and "" both normalise to nil; a non-empty value runs the
+		// same alphabet and 64-char bound a PRODUCT sku does, because they share
+		// one namespace (VAR-04).
+		if v.SKU != nil {
+			sku := strings.TrimSpace(*v.SKU)
+			if sku == "" {
+				v.SKU = nil
+			} else {
+				clean, err := ValidateSKU(sku)
+				if err != nil {
+					return fieldIssue(fmt.Sprintf("variants.%d.sku", i), issueOf(err))
+				}
+				v.SKU = &clean
+			}
+		}
+
+		// 7. weight_grams and is_active.
+		if v.WeightGrams != nil && *v.WeightGrams < 0 {
+			return fieldIssue(fmt.Sprintf("variants.%d.weight_grams", i), "negative_value")
+		}
+		if v.IsActive == nil {
+			t := true
+			v.IsActive = &t
+		}
+	}
+	*in.Variants = variants
+
+	// 8. Empty option_names REQUIRES empty variants. Dropping the axes while
+	// keeping rows is the one shape the arity rule cannot describe.
+	if len(names) == 0 && len(variants) > 0 {
+		return fieldIssue("variants", "arity_mismatch")
+	}
+	return nil
+}
+
+// issueOf pulls the machine issue code out of a seam *FieldError, so the API and
+// the CSV report describe the same bad cell with the same word.
+func issueOf(err error) string {
+	var fe *FieldError
+	if errors.As(err, &fe) {
+		return fe.Issue
+	}
+	return "unsupported_value"
 }
 
 func checkName(name string) []web.FieldIssue {

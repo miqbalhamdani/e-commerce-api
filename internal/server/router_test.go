@@ -141,6 +141,90 @@ func TestPlatformRoutesAreMounted(t *testing.T) {
 	}
 }
 
+// TestTenantFeatureRoutesAreMounted is the same wiring assertion as
+// TestPlatformRoutesAreMounted, for the two run-2 features that add a route tree
+// of their own. A package that compiles but is never mounted is the silent
+// absence the isolation and RBAC suites cannot see, so the route TABLE is
+// asserted rather than the build.
+//
+// Deps.Platform is nil here on purpose: brands and featured curation are mounted
+// unconditionally and must not depend on the console being configured.
+//
+// Note the TRAILING SLASH on the collection routes. r.Route("/brands", …) with
+// Get("/", …) registers /v1/brands/ in chi's route table — both forms are served,
+// but the walk reports the slashed one, and asserting the unslashed string fails.
+//
+// Variants deliberately has no entry of its own: its two routes live inside
+// product.Handler.Mount, which router.go already called before this run. Marketplace
+// links deliberately have none either — they are a field on the product payload
+// and tests/no_outbound_fetch_test.go asserts no route ever appears for them.
+func TestTenantFeatureRoutesAreMounted(t *testing.T) {
+	got := routeSet(t, New(testDeps(t, false)))
+
+	want := []string{
+		// brands (migration 0010) — five routes, viewer-readable, manager+ writes.
+		"GET /v1/brands/",
+		"POST /v1/brands/",
+		"GET /v1/brands/{id}",
+		"PATCH /v1/brands/{id}",
+		"DELETE /v1/brands/{id}",
+		// featured curation (migration 0012) — read the list, replace the list.
+		// There is no POST, no DELETE /{id} and no partial-order endpoint.
+		"GET /v1/featured/",
+		"PUT /v1/featured/",
+	}
+	for _, w := range want {
+		if !got[w] {
+			t.Errorf("route not mounted: %s", w)
+		}
+	}
+}
+
+// Mounted is not the same as reachable: chi must dispatch into the tenant chain
+// rather than answering 404. No cookie is sent, so the expected answer is the
+// Authenticate 401 — anything but a 404.
+func TestTenantFeatureRoutesAreReachable(t *testing.T) {
+	h := New(testDeps(t, false))
+
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/v1/brands"},
+		{http.MethodGet, "/v1/featured"},
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code == http.StatusNotFound {
+			t.Errorf("%s %s answered 404: the tree is not mounted", tc.method, tc.path)
+			continue
+		}
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s %s = %d, want 401 (no session)", tc.method, tc.path, rec.Code)
+		}
+	}
+}
+
+// CUR-T09 — "no unauthenticated route serves featured products" is a PROPERTY,
+// and properties are lost silently. The route tree built with a nil
+// Deps.Platform still contains the full public group, so any `featured` path
+// that is reachable without Authenticate shows up here. This is the assertion
+// that would catch a future curation.MountPublic, which the 401 test alone
+// cannot.
+func TestNoUnauthenticatedFeaturedRoute(t *testing.T) {
+	h := New(testDeps(t, false))
+	for route := range routeSet(t, h) {
+		if !strings.Contains(strings.ToLower(route), "featured") {
+			continue
+		}
+		// Every featured route must sit behind the authenticated chain. With no
+		// session the answer is 401 — never a 200 and never a 404.
+		method, path, _ := strings.Cut(route, " ")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(method, strings.TrimSuffix(path, "/"), nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s answered %d with no session, want 401", route, rec.Code)
+		}
+	}
+}
+
 // A mounted route must also be REACHABLE: chi must dispatch to the platform
 // chain rather than answering 404. No cookie is sent, so the expected answer is
 // the platform Authenticate 401 — anything but a 404.

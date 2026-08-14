@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/escape/e-commerce-api/auth"
+	"github.com/escape/e-commerce-api/feature"
 	"github.com/escape/e-commerce-api/importer"
 	"github.com/escape/e-commerce-api/internal/blob"
 	"github.com/escape/e-commerce-api/product"
@@ -117,7 +118,22 @@ func (w *Worker) HandleGenerate(ctx context.Context, t *asynq.Task) error {
 
 	item, err := auth.RunAsTenant(ctx, w.deps.Pool, p.TenantRef,
 		func(ctx context.Context, tx pgx.Tx) (WorkItem, error) {
-			return Claim(ctx, tx, p.JobID)
+			it, err := Claim(ctx, tx, p.JobID)
+			if err != nil {
+				return WorkItem{}, err
+			}
+			// The FIRST tenant transaction resolves the module flags, once. The
+			// header, the row shape and the page size all come from this one answer,
+			// so none of the three can disagree with the others mid-file.
+			set, err := feature.Resolve(ctx, tx)
+			if err != nil {
+				return WorkItem{}, err
+			}
+			it.Columns = ColumnSet{
+				Brands:   set.Enabled(feature.Brands),
+				Variants: set.Enabled(feature.Variants),
+			}
+			return it, nil
 		})
 	if err != nil {
 		if errors.Is(err, ErrNotClaimable) {
@@ -157,9 +173,14 @@ func (w *Worker) run(ctx context.Context, p GeneratePayload, item WorkItem) erro
 	}
 	defer mw.Abort()
 
-	cw, err := NewWriter(mw)
+	cw, err := NewWriter(mw, item.Columns)
 	if err != nil {
 		return err
+	}
+
+	pageSize := PageSize
+	if item.Columns.Variants {
+		pageSize = PageSizeWithVariants
 	}
 
 	// One page per transaction, NOT one transaction for the whole export.
@@ -171,28 +192,27 @@ func (w *Worker) run(ctx context.Context, p GeneratePayload, item WorkItem) erro
 	// point-in-time snapshot, and that is documented rather than paid for with a
 	// class of production incidents where a slow bucket wedges a connection.
 	var cursor product.Cursor
+	products := 0
 	for {
-		type pageOut struct {
-			next product.Cursor
-			more bool
-		}
-		out, err := auth.RunAsTenant(ctx, w.deps.Pool, p.TenantRef,
-			func(ctx context.Context, tx pgx.Tx) (pageOut, error) {
+		page, err := auth.RunAsTenant(ctx, w.deps.Pool, p.TenantRef,
+			func(ctx context.Context, tx pgx.Tx) (product.Page, error) {
 				if err := Heartbeat(ctx, tx, item.ID); err != nil {
-					return pageOut{}, err
+					return product.Page{}, err
 				}
-				next, more, err := product.StreamExport(ctx, tx, filters, cursor, PageSize,
+				return product.StreamExport(ctx, tx, filters, cursor, pageSize,
+					item.Columns.Variants,
 					func(row product.ExportRow) error { return cw.Write(row) })
-				return pageOut{next: next, more: more}, err
 			})
 		if err != nil {
 			return err
 		}
-		if !out.more {
-			cursor = out.next
+		// Products — NOT rows — drives the cursor and the "more" heuristic, so a
+		// variant fan-out cannot perturb paging.
+		products += page.Products
+		cursor = page.Next
+		if !page.More {
 			break
 		}
-		cursor = out.next
 	}
 
 	if err := cw.Close(); err != nil {
@@ -212,7 +232,7 @@ func (w *Worker) run(ctx context.Context, p GeneratePayload, item WorkItem) erro
 			if err := Complete(ctx, tx, item.ID, key, cw.Rows(), bytesWritten); err != nil {
 				return struct{}{}, err
 			}
-			return struct{}{}, RecordActivity(ctx, tx, item.ID, cw.Rows(), item.Filters)
+			return struct{}{}, RecordActivity(ctx, tx, item.ID, cw.Rows(), products, item.Filters)
 		})
 	if errors.Is(err, ErrNotClaimable) {
 		return nil

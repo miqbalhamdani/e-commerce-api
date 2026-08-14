@@ -200,6 +200,12 @@ func (s *Store) List(ctx context.Context, page web.PageParams, statuses []string
 type WorkItem struct {
 	ID      uuid.UUID
 	Filters map[string]string
+	// Columns is the module-dependent header shape, resolved ONCE per job inside
+	// the same tenant transaction that claimed it, so it cannot vary mid-file.
+	// The worker has no request and therefore no middleware: feature.Resolve is
+	// the only way it can know, and feature.Set fails closed, so a resolution bug
+	// yields a v2 file rather than a file exposing a disabled module.
+	Columns ColumnSet
 }
 
 // ErrNotClaimable means the guard clause matched zero rows: terminal, already
@@ -264,10 +270,19 @@ func Fail(ctx context.Context, tx pgx.Tx, id uuid.UUID, code, message string) er
 }
 
 // RecordActivity writes the audit entry. One per job.
-func RecordActivity(ctx context.Context, tx pgx.Tx, id uuid.UUID, rows int, filters map[string]string) error {
+//
+// row_count means CSV DATA LINES. product_count is the number of PRODUCTS the
+// stream covered, which for a variants-enabled tenant is smaller — the download
+// screen quotes "1,204 rows · 342 products" when the two differ and "342 products"
+// when they do not. Keeping both is what stops the fan-out from silently redefining
+// row_count with no code acknowledging it.
+func RecordActivity(ctx context.Context, tx pgx.Tx, id uuid.UUID, rows, products int,
+	filters map[string]string) error {
+
 	return activity.Record(ctx, tx, activity.EntityExport, id, activity.ActionExported,
 		activity.Diff{
-			"row_count": activity.Change{New: rows},
-			"filters":   activity.Change{New: filters},
+			"row_count":     activity.Change{New: rows},
+			"product_count": activity.Change{New: products},
+			"filters":       activity.Change{New: filters},
 		})
 }

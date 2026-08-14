@@ -55,7 +55,10 @@ func firstIssue(t *testing.T, e *web.APIError) web.FieldIssue {
 func TestSortWhitelistIsClosed(t *testing.T) {
 	got := SortKeys()
 	sort.Strings(got)
-	want := []string{"created_at", "name", "price", "relevance", "updated_at"}
+	// "featured" joined the set in wave 3 (featured-curation-contract.md §7.2). It
+	// is the only key needing a join, a bespoke ORDER BY and the cold path, and all
+	// three live behind ListQuery.needsCurationJoin / orderBy / usesKeyset.
+	want := []string{"created_at", "featured", "name", "price", "relevance", "updated_at"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("sort whitelist = %v, want %v (update docs/design/products-contract.md too)", got, want)
 	}

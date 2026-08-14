@@ -86,6 +86,13 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 	for k, v := range in.Filters {
 		values.Set(k, v)
 	}
+	// BEFORE ParseListFilters, or an export carrying brand_id / has_variants /
+	// featured from a tenant with that module off reaches SQL. Same map, same
+	// helper, same 403 the list endpoint gives — product owns both.
+	if err := product.RejectDisabledFilters(ident, values); err != nil {
+		web.ErrorFrom(w, r, err)
+		return
+	}
 	filters, err := product.ParseListFilters(values)
 	if err != nil {
 		web.ErrorFrom(w, r, err)
